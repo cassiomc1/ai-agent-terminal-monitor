@@ -37,6 +37,7 @@ SESSION_SOCKET_NAME = "session-control.sock"
 SESSION_LOCK_NAME = "managed-session.lock"
 STARTUP_TIMEOUT_SECONDS = 10.0
 STARTUP_LOCK_TIMEOUT_SECONDS = 30.0
+STREAM_READ_TIMEOUT_SECONDS = 70.0
 # Upper bound for waiting on a spawned host to exit. Must exceed the host-side
 # SIGTERM grace so a cooperating host is always reaped instead of orphaned.
 TERMINATE_REAP_SECONDS = 15.0
@@ -269,13 +270,13 @@ class ManagedSessionClient:
         return token
 
     @classmethod
-    def connect(cls, state_dir: str) -> ManagedSessionClient:
+    def connect(cls, state_dir: str, *, allow_metadata_fallback: bool = True) -> ManagedSessionClient:
         token = cls._load_token(state_dir)
         meta = _read_metadata(state_dir)
         session_id = str((meta or {}).get("session_id", ""))
         client = cls(state_dir, token, session_id)
-        # Validate immediately so stale metadata fails fast.
-        status = client.status()
+        # Startup must authenticate the current host, not an old durable exit.
+        status = client.status(allow_metadata_fallback=allow_metadata_fallback)
         if session_id and status.session_id and status.session_id != session_id:
             client.close()
             raise ValueError("E_SESSION_STALE: Managed session metadata exists but no authenticated live host is available.")
@@ -348,7 +349,7 @@ class ManagedSessionClient:
         while time.monotonic() < deadline:
             exited = proc.poll()
             try:
-                client = cls.connect(state_dir)
+                client = cls.connect(state_dir, allow_metadata_fallback=False)
             except (OSError, ValueError, SessionProtocolError) as exc:
                 if exited is not None:
                     _reap_host_proc(state_dir, timeout=0)
@@ -358,7 +359,9 @@ class ManagedSessionClient:
                 time.sleep(0.1)
                 continue
             try:
-                status = client.status()
+                status = client.status(allow_metadata_fallback=False)
+                if status.host_pid != proc.pid:
+                    raise ValueError("E_SESSION_STALE: startup status came from a different host.")
             except (OSError, ValueError, SessionProtocolError) as exc:
                 last_error = exc
                 with _suppress():
@@ -408,13 +411,13 @@ class ManagedSessionClient:
             raise RuntimeError(error)
         return resp
 
-    def status(self) -> ManagedSessionStatus:
+    def status(self, *, allow_metadata_fallback: bool = True) -> ManagedSessionStatus:
         try:
             resp = self._request({"op": "status"})
         except (ConnectionError, OSError, SessionProtocolError, ValueError) as exc:
             # Host may have exited cleanly and removed the socket; fall back
             # to durable metadata so child exit remains observable.
-            fallback = _read_metadata(self._state_dir)
+            fallback = _read_metadata(self._state_dir) if allow_metadata_fallback else None
             if isinstance(fallback, dict) and (fallback.get("state") == "exited" or fallback.get("exit_code") is not None):
                 try:
                     exit_code = fallback.get("exit_code")
@@ -564,7 +567,7 @@ class ManagedSessionClient:
         try:
             sock.connect(str(socket_path))
             send_message(sock, {"version": PROTOCOL_VERSION, "token": self._token, "op": "stream"})
-            sock.settimeout(70.0)
+            sock.settimeout(STREAM_READ_TIMEOUT_SECONDS)
             reader = FramedReader(sock)
             try:
                 initial = _read_chunked_snapshot(reader)
@@ -586,6 +589,8 @@ class ManagedSessionClient:
                         yield base64.b64decode(raw.encode("ascii"))
                     except (binascii.Error, ValueError):
                         break
+                elif kind == "heartbeat":
+                    continue
                 elif kind == "exit":
                     break
                 else:

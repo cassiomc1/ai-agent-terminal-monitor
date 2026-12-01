@@ -1471,6 +1471,7 @@ class SupervisorV2Tests(unittest.TestCase):
     def test_final_verifier_requires_every_safety_invariant(self):
         good = {
             "pr_merged": True,
+            "merge_incorporated": True,
             "pr_head": "abc",
             "checked_head": "abc",
             "checks_green": True,
@@ -1497,7 +1498,7 @@ class SupervisorV2Tests(unittest.TestCase):
             ("git", "rev-parse", "origin/main"): (0, "def", ""),
             ("git", "status", "--porcelain"): (0, "", ""),
             ("git", "tag", "--list"): (0, "", ""),
-            ("pgrep", "-af", "(?:^|/)(?:npm|pnpm|yarn)(?:\\s|$)"): (1, "", ""),
+            ("ps", "-axo", "pid=,command="): (1, "", ""),
         }
         with mock.patch.object(terminal_monitor.github, "run_command", side_effect=lambda cmd, cwd=None: commands.get(tuple(cmd), (1, "", ""))), mock.patch(
             "shutil.which", return_value=None
@@ -1513,7 +1514,7 @@ class SupervisorV2Tests(unittest.TestCase):
             ("git", "rev-parse", "origin/main"): (0, "def", ""),
             ("git", "status", "--porcelain"): (0, "", ""),
             ("git", "tag", "--list"): (0, "", ""),
-            ("pgrep", "-af", "(?:^|/)(?:npm|pnpm|yarn)(?:\\s|$)"): (
+            ("ps", "-axo", "pid=,command="): (
                 0,
                 "70135 python terminal_monitor.py --prohibition Do not publish to npm",
                 "",
@@ -2392,6 +2393,314 @@ class HardeningReviewRegressionTests(unittest.TestCase):
                 ):
                     self.assertTrue(terminal_monitor._monitor_process_matches(123, p1))
                     self.assertFalse(terminal_monitor._monitor_process_matches(123, p2))
+
+    def test_publication_policy_covers_package_managers_and_options(self):
+        policy = terminal_monitor.PolicyEnvelope(prohibitions=("Do not publish to npm.",))
+        actions = ["npm publish", "pnpm publish", "yarn publish", "yarn npm publish",
+                   "npm --registry=https://registry.npmjs.org publish", "npm --registry https://registry.npmjs.org publish",
+                   "pnpm --filter package publish", "npm --access public --registry=https://registry.npmjs.org publish"]
+        for action in actions:
+            with self.subTest(action=action):
+                self.assertFalse(policy.authorize_action(action)[0])
+                self.assertEqual(terminal_monitor.classify_action_risk(action, npm_publish_allowed=True), "attention")
+        self.assertTrue(policy.authorize_action("Do not pnpm publish.")[0])
+        self.assertTrue(policy.authorize_action("npm --registry=https://registry.npmjs.org install")[0])
+        for action in ("npm -w package publish", "pnpm -- publish", "npm --dry-run\t\t--access public publish"):
+            with self.subTest(action=action):
+                self.assertFalse(policy.authorize_action(action)[0])
+
+    def test_publication_policy_handles_long_option_sequences_without_backtracking(self):
+        script = (
+            "from terminal_monitor.safety import _contains_positive_npm_publication as detects\n"
+            "for unit in (' -! -', ' -! -!', ' --flag\\t\\t--other'):\n"
+            "    assert not detects('npm' + unit * 2000 + ' install')\n"
+            "assert detects('npm' + ' --flag value' * 2000 + ' publish')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=REPO_ROOT, capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_permission_approval_authorizes_requested_operation(self):
+        for operation in ("npm publish", "pnpm publish", "rm -rf build", "git reset --hard", "python -m unittest"):
+            with self.subTest(operation=operation), tempfile.TemporaryDirectory() as directory, mock.patch.object(
+                terminal_monitor.monitor, "get_git_status", return_value=terminal_monitor.GitStatus()
+            ), mock.patch.object(terminal_monitor.monitor, "collect_process_activity", return_value=terminal_monitor.ProcessActivity()):
+                history = f"Do you want to run {operation}? [y/n]"
+                backend = MockBackend({"ok": True, "hist": history})
+                monitor = terminal_monitor.TerminalMonitor(terminal_monitor.MonitorConfig(
+                    profile="claude", process="claude", auto_allow_permissions=True, idle_seconds=0,
+                    prompt_fast_threshold_seconds=0, cooldown_seconds=0, smart_nudges=False,
+                    objective="Complete the task", prohibitions=["Do not publish to npm."], state_dir=directory,
+                ), backend=backend)
+                code, message = monitor.step()
+                if operation == "python -m unittest":
+                    self.assertIsNone(code)
+                    self.assertEqual(backend.sent_payloads, ["y"])
+                else:
+                    self.assertEqual(code, 3)
+                    self.assertIn("policy_conflict", message)
+                    self.assertEqual(backend.sent_payloads, [])
+
+    def test_managed_monitor_dry_run_never_starts_an_agent(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            terminal_monitor.managed_pty, "managed_session_is_reconnectable", return_value=False
+        ), mock.patch.object(terminal_monitor.monitor, "get_git_status", return_value=terminal_monitor.GitStatus()), mock.patch.object(
+            MockBackend, "owns_process", new_callable=mock.PropertyMock, return_value=True
+        ):
+            backend = MockBackend()
+            backend.start_managed = mock.Mock()
+            backend.reconnect = mock.Mock()
+            monitor = terminal_monitor.TerminalMonitor(terminal_monitor.MonitorConfig(
+                backend="pty", agent_command=("agent",), dry_run=True, state_dir=directory,
+            ), backend=backend)
+            self.assertIsNone(monitor.managed_identity)
+            backend.start_managed.assert_not_called()
+            backend.reconnect.assert_not_called()
+
+    def test_dry_run_monitor_never_creates_a_remote_share(self):
+        with mock.patch.object(sys, "argv", ["terminal-monitor", "--dry-run"]), mock.patch.object(
+            terminal_monitor.cli, "config_from_args", return_value=terminal_monitor.MonitorConfig(dry_run=True, remote_provider="shell-online")
+        ), mock.patch.object(terminal_monitor.cli, "TerminalMonitor") as monitor, mock.patch.object(terminal_monitor.cli, "_create_share") as create:
+            monitor.return_value.run.return_value = 0
+            self.assertEqual(terminal_monitor.main(), 0)
+            create.assert_not_called()
+
+    def test_queued_attempt_recovers_after_execution_output(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            terminal_monitor.monitor, "get_git_status", return_value=terminal_monitor.GitStatus()
+        ), mock.patch.object(terminal_monitor.monitor, "collect_process_activity", return_value=terminal_monitor.ProcessActivity()):
+            backend = MockBackend({"ok": True, "hist": "Ready for next task."})
+            monitor = terminal_monitor.TerminalMonitor(terminal_monitor.MonitorConfig(
+                continue_text="Continue safely", idle_seconds=0, cooldown_seconds=0, smart_nudges=False, state_dir=directory,
+            ), backend=backend)
+            monitor.step()
+            monitor.config.cooldown_seconds = 60
+            attempt_id = monitor.task_state.last_attempt_id
+            backend.tab_response["hist"] += "\nContinue safely\nQUEUED"
+            monitor.step()
+            self.assertEqual(monitor.attempt_ledger.latest(attempt_id)["status"], "queued")
+            monitor.step()
+            self.assertEqual(monitor.attempt_ledger.latest(attempt_id)["status"], "queued")
+            backend.tab_response["hist"] += "\nAgent started the next task. esc to cancel"
+            monitor.step()
+            self.assertEqual(monitor.attempt_ledger.latest(attempt_id)["status"], "accepted")
+            backend.tab_response["hist"] += "\nAll tasks complete."
+            monitor.step()
+            self.assertEqual(monitor.attempt_ledger.latest(attempt_id)["status"], "completed")
+
+    def test_premature_completion_continues_outstanding_merge_work(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.object(
+            terminal_monitor.monitor, "get_git_status", return_value=terminal_monitor.GitStatus(is_repo=True, branch="feature", head="a" * 40)
+        ), mock.patch.object(terminal_monitor.monitor, "capture_safety_baseline", return_value={}), mock.patch.object(
+            terminal_monitor.monitor, "get_current_pr_snapshot", return_value=None
+        ), mock.patch.object(terminal_monitor.monitor, "collect_process_activity", return_value=terminal_monitor.ProcessActivity()):
+            backend = MockBackend({"ok": True, "hist": "All tasks complete.\nReady"})
+            monitor = terminal_monitor.TerminalMonitor(terminal_monitor.MonitorConfig(
+                supervise=True, idle_seconds=0, cooldown_seconds=0, state_dir=directory,
+            ), backend=backend)
+            code, message = monitor.step()
+            self.assertIsNone(code)
+            self.assertIn("SENT", message)
+            self.assertEqual(len(backend.sent_payloads), 1)
+            self.assertIn("Pull Request", backend.sent_payloads[0])
+
+    def test_post_merge_base_branch_transition_keeps_drift_and_dirty_guards(self):
+        for pr_state, branch, dirty, expected in (("MERGED", "main", False, None), ("OPEN", "main", False, 3),
+                                                  ("MERGED", "other", False, 3), ("MERGED", "main", True, 3)):
+            with self.subTest(state=pr_state, branch=branch, dirty=dirty), tempfile.TemporaryDirectory() as directory, mock.patch.object(
+                terminal_monitor.monitor, "get_git_status", return_value=terminal_monitor.GitStatus(is_repo=True, branch="feature", head="a" * 40)
+            ) as git, mock.patch.object(terminal_monitor.monitor, "capture_safety_baseline", return_value={}), mock.patch.object(
+                terminal_monitor.monitor, "get_current_pr_snapshot", return_value={"number": 7, "state": pr_state, "baseRefName": "main", "headRefOid": "a" * 40}
+            ), mock.patch.object(terminal_monitor.monitor, "collect_process_activity", return_value=terminal_monitor.ProcessActivity()):
+                monitor = terminal_monitor.TerminalMonitor(terminal_monitor.MonitorConfig(
+                    supervise=True, expected_branch="feature", smart_nudges=False, desktop_notifications=False, state_dir=directory,
+                ), backend=MockBackend())
+                git.return_value = terminal_monitor.GitStatus(is_repo=True, branch=branch, dirty=dirty, head="b" * 40)
+                code, message = monitor.step()
+                self.assertEqual(code, expected, message)
+                if expected == 3:
+                    self.assertIn("repository_safety", message)
+                else:
+                    self.assertEqual(monitor.task_state.last_known_stage, "POST_MERGE_VERIFY")
+
+    def test_merged_pr_gate_still_requires_expected_head(self):
+        pr = {"number": 7, "state": "MERGED", "headRefOid": "b" * 40}
+        with mock.patch.object(terminal_monitor.github, "run_command", return_value=(0, json.dumps(pr), "")) as run:
+            result = terminal_monitor.merge_pull_request(".", 7, "a" * 40)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["reason"], "head_mismatch")
+        run.assert_called_once()
+
+    def test_merge_gate_rejects_non_object_github_responses(self):
+        for response in ([], None, "merged"):
+            with self.subTest(response=response), mock.patch.object(terminal_monitor.github, "run_command", return_value=(0, json.dumps(response), "")):
+                self.assertFalse(terminal_monitor.verify_merge_gate(".", 7, "a" * 40)["ok"])
+
+    def test_final_evidence_verifies_live_remote_merge_and_publish_processes(self):
+        local_head, merge_head = "a" * 40, "c" * 40
+        pr = {"state": "MERGED", "headRefOid": "d" * 40, "mergeCommit": {"oid": merge_head},
+              "statusCheckRollup": [{"conclusion": "success"}]}
+        scenarios = [
+            (local_head, 0, (0, "123 python worker.py", ""), None),
+            ("b" * 40, 0, (0, "123 python worker.py", ""), "heads_synchronized"),
+            (local_head, 1, (0, "123 python worker.py", ""), "merge_incorporated"),
+            (local_head, 0, (0, "123 /opt/bin/npm --registry=https://registry.npmjs.org publish", ""), "no_publish_process"),
+            (local_head, 0, (0, "123 /opt/bin/node /opt/lib/npm/bin/npm-cli.js publish", ""), "no_publish_process"),
+            (local_head, 0, (1, "", "ps unavailable"), "no_publish_process"),
+            ("invalid", 0, (0, "", ""), "heads_synchronized"),
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            state = terminal_monitor.TaskState(pr={"number": 7, "safetyBaselineCaptured": True, "tagsBefore": [], "releasesBefore": []})
+            for remote_head, ancestry, process_result, failure in scenarios:
+                commands = {
+                    ("git", "rev-parse", "HEAD"): (0, local_head, ""),
+                    ("git", "rev-parse", "main"): (0, local_head, ""),
+                    ("git", "rev-parse", "origin/main"): (0, local_head, ""),
+                    ("git", "ls-remote", "--exit-code", "origin", "refs/heads/main"): (0, f"{remote_head}\trefs/heads/main", ""),
+                    ("git", "merge-base", "--is-ancestor", merge_head, "main"): (ancestry, "", ""),
+                    ("git", "status", "--porcelain"): (0, "", ""),
+                    ("git", "tag", "--list"): (0, "", ""),
+                    ("gh", "pr", "view", "7", "--json", "state,headRefOid,statusCheckRollup,mergeCommit"): (0, json.dumps(pr), ""),
+                    ("gh", "release", "list", "--limit", "100", "--json", "tagName"): (0, "[]", ""),
+                    ("ps", "-axo", "pid=,command="): process_result,
+                }
+                with self.subTest(remote_head=remote_head, ancestry=ancestry, process=process_result), mock.patch.object(
+                    terminal_monitor.github, "run_command", side_effect=lambda cmd, cwd=None, commands=commands: commands.get(tuple(cmd), (1, "", "unknown command"))
+                ), mock.patch("shutil.which", return_value="gh"):
+                    evidence = terminal_monitor.collect_final_evidence(directory, state)
+                    report = terminal_monitor.evaluate_final_state(evidence)
+                    if failure is None:
+                        self.assertTrue(report.ok, report.failures)
+                    else:
+                        self.assertFalse(report.ok)
+                        self.assertIn(failure, report.failures)
+
+    def test_monitor_process_matches_accepts_exact_entrypoint_forms(self):
+        import shlex
+
+        with tempfile.TemporaryDirectory(prefix="monitor review ") as directory:
+            state_dir = pathlib.Path(directory).resolve()
+            entrypoints = [
+                ["/usr/bin/terminal-monitor"],
+                ["/usr/bin/terminal-monitor-supervise"],
+                [sys.executable, "-m", "terminal_monitor"],
+                [sys.executable, "-m", "terminal_monitor.supervise"],
+                [sys.executable, "/app/terminal_monitor.py"],
+                [sys.executable, "/app/supervisor.py"],
+                [sys.executable, "/app/bin/terminal-monitor"],
+                [sys.executable, "/app/bin/terminal-monitor-supervise"],
+            ]
+            with mock.patch.object(terminal_monitor.status, "pid_is_alive", return_value=True):
+                for entrypoint in entrypoints:
+                    command = shlex.join([*entrypoint, "supervise", "--state-dir", str(state_dir)])
+                    with self.subTest(entrypoint=entrypoint), mock.patch.object(
+                        terminal_monitor.status, "run_command", return_value=(0, command, "")
+                    ):
+                        self.assertTrue(terminal_monitor._monitor_process_matches(123, state_dir))
+                        self.assertFalse(terminal_monitor._monitor_process_matches(123, state_dir / "other"))
+
+    def test_monitor_process_matches_rejects_hosts_and_incidental_markers(self):
+        import shlex
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = pathlib.Path(directory).resolve()
+            pathlib.Path(directory, "monitor.pid").write_text(json.dumps({"pid": 123}), encoding="utf-8")
+            commands = [
+                [sys.executable, "-m", "terminal_monitor.session_host", "--state-dir", str(state_dir)],
+                [sys.executable, "worker.py", "terminal_monitor", "--state-dir", str(state_dir)],
+                [sys.executable, "-c", "print('terminal_monitor')", "--state-dir", str(state_dir)],
+                ["/bin/echo", "terminal-monitor", "--state-dir", str(state_dir)],
+                ["/usr/bin/not-terminal-monitor", "--state-dir", str(state_dir)],
+            ]
+            with mock.patch.object(terminal_monitor.status, "pid_is_alive", return_value=True):
+                for command in commands:
+                    with self.subTest(command=command), mock.patch.object(
+                        terminal_monitor.status, "run_command", return_value=(0, shlex.join(command), "")
+                    ):
+                        self.assertFalse(terminal_monitor._monitor_process_matches(123, state_dir))
+
+    def test_stop_monitor_never_signals_a_managed_host(self):
+        import shlex
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = str(pathlib.Path(directory).resolve())
+            pathlib.Path(directory, "status.json").write_text(
+                json.dumps({"running": True, "monitor_pid": 123, "git": {"branch": "main"}}), encoding="utf-8"
+            )
+            command = shlex.join([sys.executable, "-m", "terminal_monitor.session_host", "--state-dir", state_dir])
+            with mock.patch.object(terminal_monitor.status, "pid_is_alive", return_value=True), mock.patch.object(
+                terminal_monitor.status, "run_command", return_value=(0, command, "")
+            ), mock.patch.object(terminal_monitor.os, "kill") as kill:
+                result = terminal_monitor.stop_monitor(directory)
+            self.assertTrue(result["ok"])
+            self.assertEqual(result["signal"], "none")
+            kill.assert_not_called()
+
+    def test_monitor_process_matches_requires_state_argument_or_matching_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = pathlib.Path(directory).resolve()
+            command = f"/usr/bin/terminal-monitor supervise --objective '{state_dir.name}'"
+            with mock.patch.object(terminal_monitor.status, "pid_is_alive", return_value=True), mock.patch.object(
+                terminal_monitor.status, "run_command", return_value=(0, command, "")
+            ):
+                self.assertFalse(terminal_monitor._monitor_process_matches(123, state_dir))
+                pathlib.Path(directory, "monitor.pid").write_text(json.dumps({"pid": 123}), encoding="utf-8")
+                self.assertTrue(terminal_monitor._monitor_process_matches(123, state_dir))
+
+    def test_resume_monitor_rejects_malformed_command_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = str(pathlib.Path(directory).resolve())
+            pathlib.Path(directory, "status.json").write_text(
+                json.dumps({"running": False, "git": {"branch": "main"}}), encoding="utf-8"
+            )
+            commands = [123, True, None, {}, "terminal-monitor", [sys.executable, 123],
+                        [sys.executable, "-m", "terminal_monitor", "supervise", "--state-dir", state_dir, "bad\x00arg"]]
+            with mock.patch("subprocess.Popen") as popen:
+                for command in commands:
+                    with self.subTest(command=command):
+                        pathlib.Path(directory, "monitor.json").write_text(json.dumps({"command": command}), encoding="utf-8")
+                        result = terminal_monitor.resume_monitor(directory, project_dir=directory)
+                        self.assertFalse(result["ok"])
+                        self.assertIn("untrusted", result["error"])
+                popen.assert_not_called()
+
+    def test_interrupt_child_cli_dry_run_validates_without_signalling(self):
+        import io
+
+        backend = MockBackend()
+        backend.pids = [100]
+        for pid, expected in ((200, True), (100, False), (999, False)):
+            with self.subTest(pid=pid), mock.patch.object(sys, "argv", ["terminal-monitor", "interrupt-child", "--pid", str(pid)]), mock.patch.object(
+                terminal_monitor.cli, "config_from_args", return_value=terminal_monitor.MonitorConfig(dry_run=True)
+            ), mock.patch.object(terminal_monitor.cli, "get_backend", return_value=backend), mock.patch.object(
+                terminal_monitor.cli, "_parent_pid", side_effect=lambda child: {200: 100}.get(child)
+            ), mock.patch.object(terminal_monitor.cli, "_children_pids", return_value=[]), mock.patch.object(
+                terminal_monitor.os, "kill"
+            ) as kill, mock.patch.object(sys, "stdout", new_callable=io.StringIO) as output:
+                result = terminal_monitor.main()
+                self.assertEqual(result, 0 if expected else 2)
+                payload = json.loads(output.getvalue())
+                self.assertTrue(payload["dry_run"])
+                self.assertEqual(payload["ok"], expected)
+                kill.assert_not_called()
+
+    def test_interrupt_child_cli_signals_verified_tree_without_dry_run(self):
+        import io
+        import signal
+
+        backend = MockBackend()
+        backend.pids = [100]
+        with mock.patch.object(sys, "argv", ["terminal-monitor", "interrupt-child", "--pid", "200"]), mock.patch.object(
+            terminal_monitor.cli, "config_from_args", return_value=terminal_monitor.MonitorConfig()
+        ), mock.patch.object(terminal_monitor.cli, "get_backend", return_value=backend), mock.patch.object(
+            terminal_monitor.cli, "_parent_pid", return_value=100
+        ), mock.patch.object(terminal_monitor.cli, "_children_pids", side_effect=lambda pid: [201] if pid == 200 else []), mock.patch.object(
+            terminal_monitor.os, "kill"
+        ) as kill, mock.patch.object(sys, "stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(terminal_monitor.main(), 0)
+            self.assertIn("INTERRUPTED_TREE", output.getvalue())
+            self.assertEqual(kill.call_args_list, [mock.call(201, signal.SIGINT), mock.call(200, signal.SIGINT)])
 
     def test_web_server_host_query_routing_content_length_and_instances_sanitization(self):
         import socket as _socket

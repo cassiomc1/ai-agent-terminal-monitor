@@ -640,8 +640,14 @@ def main() -> int:
     if args.command == "interrupt-child":
         backend = get_backend(config.backend, state_dir=config.state_dir)
         roots = set(backend.get_pids(config.process))
-        ok = interrupt_process_tree(roots, args.pid, parent_of=_parent_pid, children_of=_children_pids)
-        print("INTERRUPTED_TREE" if ok else "REFUSED_NOT_VERIFIED_DESCENDANT")
+        ok = interrupt_process_tree(
+            roots, args.pid, parent_of=_parent_pid, children_of=_children_pids,
+            signaler=(lambda _pid, _sig: None) if config.dry_run else os.kill,
+        )
+        if config.dry_run:
+            print(json.dumps({"dry_run": True, "action": "interrupt-child", "pid": args.pid, "ok": ok}, indent=2))
+        else:
+            print("INTERRUPTED_TREE" if ok else "REFUSED_NOT_VERIFIED_DESCENDANT")
         return 0 if ok else 2
 
     if args.command == "restart-agent":
@@ -716,7 +722,7 @@ def main() -> int:
     # succeeds. Provider failure is non-fatal: local supervision continues.
     # A previously saved active share must be stopped first; if that stop
     # fails, share creation is aborted rather than multiplying remote links.
-    if remote_provider in ("shell-online", "shell.online", "shell_online"):
+    if remote_provider in ("shell-online", "shell.online", "shell_online") and not config.dry_run:
         try:
             from .shell_online import ShellOnlineProvider
 
