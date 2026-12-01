@@ -117,7 +117,7 @@ HIGH_RISK_ACTION_MARKERS = (
     "publish release",
 )
 NPM_PUBLICATION_PATTERNS = (
-    re.compile(r"\b(?:npm|pnpm|yarn)(?:\s+--?[^\s;&|]+(?:\s+(?!-)[^\s;&|]+)?)*\s+(?:publish|unpublish|version)\b", re.IGNORECASE),
+    re.compile(r"\b(?:npm|pnpm|yarn)(?:\s+-[^\s;&|]+(?:\s+[^-\s;&|][^\s;&|]*)?)*\s+(?:publish|unpublish|version)\b", re.IGNORECASE),
     re.compile(r"\b(?:publish|unpublish|version)\s+(?:the\s+)?(?:package\s+)?to\s+npm\b", re.IGNORECASE),
 )
 NPM_NEGATION_PATTERN = re.compile(

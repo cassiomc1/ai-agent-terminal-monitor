@@ -2405,6 +2405,21 @@ class HardeningReviewRegressionTests(unittest.TestCase):
                 self.assertEqual(terminal_monitor.classify_action_risk(action, npm_publish_allowed=True), "attention")
         self.assertTrue(policy.authorize_action("Do not pnpm publish.")[0])
         self.assertTrue(policy.authorize_action("npm --registry=https://registry.npmjs.org install")[0])
+        for action in ("npm -w package publish", "pnpm -- publish", "npm --dry-run\t\t--access public publish"):
+            with self.subTest(action=action):
+                self.assertFalse(policy.authorize_action(action)[0])
+
+    def test_publication_policy_handles_long_option_sequences_without_backtracking(self):
+        script = (
+            "from terminal_monitor.safety import _contains_positive_npm_publication as detects\n"
+            "for unit in (' -! -', ' -! -!', ' --flag\\t\\t--other'):\n"
+            "    assert not detects('npm' + unit * 2000 + ' install')\n"
+            "assert detects('npm' + ' --flag value' * 2000 + ' publish')\n"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", script], cwd=REPO_ROOT, capture_output=True, text=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_permission_approval_authorizes_requested_operation(self):
         for operation in ("npm publish", "pnpm publish", "rm -rf build", "git reset --hard", "python -m unittest"):
