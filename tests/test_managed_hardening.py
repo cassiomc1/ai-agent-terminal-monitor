@@ -10,6 +10,7 @@ import json
 import os
 import pathlib
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -23,13 +24,16 @@ from unittest import mock
 REPO_ROOT = pathlib.Path(__file__).parents[1]
 sys.path.insert(0, str(REPO_ROOT))
 
-from terminal_monitor.managed_pty import ManagedSessionClient, managed_session_is_reconnectable  # noqa: E402
+from terminal_monitor import managed_pty as client_module  # noqa: E402
+from terminal_monitor import session_host as host_module  # noqa: E402
+from terminal_monitor.managed_pty import ManagedSessionClient, _read_chunked_snapshot, managed_session_is_reconnectable  # noqa: E402
 from terminal_monitor.session_host import SessionHost, SessionHostConfig, classify_startup_state  # noqa: E402
 from terminal_monitor.session_protocol import (  # noqa: E402
     MAX_CONTROL_MESSAGE_BYTES,
     MAX_SEND_BYTES,
     PROTOCOL_VERSION,
     SEND_CHUNK_BYTES,
+    FramedReader,
     SessionProtocolError,
     receive_message,
     send_message,
@@ -207,6 +211,35 @@ class OwnershipTests(ManagedTestBase):
         self.assertTrue(_wait_for(lambda: b"READY" in client.snapshot(), timeout=10.0))
         self.assertNotEqual(client.status().session_id, "old")
 
+    def test_exited_metadata_does_not_abort_delayed_new_host_readiness(self):
+        tmp = self._state_dir()
+        previous = self._start(tmp)
+        previous_id = previous.status().session_id
+        previous.terminate_session()
+        self.assertFalse(previous.status().alive)
+        self.assertEqual(_read_meta(tmp).get("state"), "exited")
+        popen = subprocess.Popen
+
+        def delayed_host(argv, **kwargs):
+            # Keep old exited metadata through multiple replacement-host startup polls.
+            bootstrap = "import time,runpy; time.sleep(0.5); runpy.run_module('terminal_monitor.session_host', run_name='__main__')"
+            proc = popen([argv[0], "-c", bootstrap, *argv[3:]], **kwargs)
+            self.addCleanup(self._cleanup_delayed_host, tmp, proc)
+            return proc
+
+        with mock.patch.object(client_module.subprocess, "Popen", side_effect=delayed_host):
+            current = self._start(tmp)
+        self.assertTrue(current.status().alive)
+        self.assertNotEqual(current.status().session_id, previous_id)
+        self.assertTrue(_wait_for(lambda: b"READY" in current.snapshot()))
+
+    def _cleanup_delayed_host(self, tmp, proc):
+        if proc.poll() is not None:
+            return
+        client = _wait_for(lambda: ManagedSessionClient.connect(tmp, allow_metadata_fallback=False), timeout=2.0)
+        if client is not None:
+            self._cleanup_client(client, tmp)
+
     def test_live_pid_missing_socket_fails_closed(self):
         tmp = self._state_dir()
         client = ManagedSessionClient.start(state_dir=tmp, command=LONG_CHILD, cwd=tmp)
@@ -337,6 +370,42 @@ class TerminateTests(ManagedTestBase):
         client.terminate_session()
         self.assertTrue(_wait_for(lambda: _pid_dead(root), timeout=15.0))
         self.assertGreaterEqual(time.monotonic() - started, 4.0)
+
+    def test_terminate_kills_ignoring_descendant_after_cooperative_leader_exit(self):
+        child = (
+            sys.executable, "-u", "-c",
+            "import os,signal,time\n"
+            "r,w=os.pipe()\n"
+            "pid=os.fork()\n"
+            "if pid==0:\n"
+            "    signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+            "    signal.signal(signal.SIGHUP, signal.SIG_IGN)\n"
+            "    os.close(r)\n"
+            "    for fd in range(3): os.close(fd)\n"
+            "    os.write(w,b'1'); os.close(w)\n"
+            "    while True: time.sleep(1)\n"
+            "os.close(w); os.read(r,1); os.close(r)\n"
+            "signal.signal(signal.SIGTERM, lambda *_: os._exit(0))\n"
+            "print('READY CHILD:%d' % pid, flush=True)\n"
+            "time.sleep(60)\n",
+        )
+        tmp = self._state_dir()
+        client = self._start(tmp, command=child)
+        data = _wait_for(lambda: client.snapshot() if b"CHILD:" in client.snapshot() else None)
+        self.assertIsNotNone(data)
+        descendant = int(data.split(b"CHILD:")[1].split()[0])
+        self.addCleanup(self._kill_test_child, descendant)
+        before = client.status()
+        self.assertEqual(os.getpgid(descendant), before.root_pid)
+        client.terminate_session()
+        self.assertTrue(_wait_for(lambda: _pid_dead(before.root_pid)))
+        self.assertTrue(_wait_for(lambda: _pid_dead(descendant)), "ignoring descendant survived group termination")
+        self.assertTrue(_pid_dead(before.host_pid), "host must wait for group escalation before returning")
+
+    @staticmethod
+    def _kill_test_child(pid):
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
 
     def test_terminate_idempotent_after_exit(self):
         tmp = self._state_dir()
@@ -914,6 +983,334 @@ class ChunkedInputTransferTests(ManagedTestBase):
         # Still usable afterwards.
         client.send_bytes(b"after\n")
         self.assertTrue(_wait_for(lambda: b"GOT:" in client.snapshot(), timeout=10.0))
+
+
+class HostConcurrencyRegressionTests(StateDirMixin, unittest.TestCase):
+    def _host(self):
+        tmp = self._state_dir()
+        return SessionHost(SessionHostConfig(session_id="race", command=("true",), cwd=tmp, state_dir=tmp))
+
+    def _worker(self, target):
+        errors = []
+
+        def run():
+            try:
+                target()
+            except BaseException as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        self.addCleanup(self._join_worker, thread, errors)
+        return thread, errors
+
+    def _join_worker(self, thread, errors):
+        thread.join(timeout=3.0)
+        self.assertFalse(thread.is_alive(), "worker did not finish")
+        self.assertEqual(errors, [])
+
+    def _stream(self, host):
+        peer, conn = socket.socketpair()
+        peer.settimeout(2.0)
+        self.addCleanup(peer.close)
+        worker, errors = self._worker(lambda: host._handle_stream(conn))
+        return peer, worker, errors
+
+    def _collect(self, peer):
+        reader = FramedReader(peer)
+        collected = bytearray(_read_chunked_snapshot(reader))
+        while True:
+            event = reader.read_message()
+            if event["event"] == "exit":
+                return bytes(collected)
+            if event["event"] == "heartbeat":
+                continue
+            self.assertEqual(event["event"], "output")
+            collected += base64.b64decode(event["data_b64"])
+
+    def _end(self, host):
+        host._exit_code = 0
+        host._exit_seen.set()
+        host._pty_eof.set()
+        host._maybe_finalize()
+
+    def test_master_close_waits_for_inflight_payload_write(self):
+        host = self._host()
+        host._master_fd = 12345
+        mutex = threading.Lock()
+        attempted = threading.Event()
+
+        class ObservedLock:
+            def __enter__(self):
+                attempted.set()
+                mutex.acquire()
+
+            def __exit__(self, *_):
+                mutex.release()
+
+        mutex.acquire()
+        self.addCleanup(lambda: mutex.release() if mutex.locked() else None)
+        with mock.patch.object(host, "_pty_write_lock", ObservedLock()), mock.patch.object(host_module.os, "close") as close:
+            closer, errors = self._worker(host._close_master)
+            self.assertTrue(attempted.wait(2.0))
+            close.assert_not_called()
+            mutex.release()
+            self._join_worker(closer, errors)
+            close.assert_called_once_with(12345)
+        self.assertIsNone(host._master_fd)
+
+    def test_partial_payload_writes_are_serialized_across_workers(self):
+        host = self._host()
+        host._master_fd = 12345
+        first_write = threading.Event()
+        second_attempt = threading.Event()
+        release = threading.Event()
+        written = bytearray()
+        mutex = threading.Lock()
+
+        class ObservedLock:
+            def __enter__(self):
+                if first_write.is_set():
+                    second_attempt.set()
+                mutex.acquire()
+
+            def __exit__(self, *_):
+                mutex.release()
+
+        def partial_write(fd, data):
+            self.assertEqual(fd, 12345)
+            if not first_write.is_set():
+                written.extend(data[:1])
+                first_write.set()
+                self.assertTrue(release.wait(2.0))
+            else:
+                written.extend(data[:1])
+            return 1
+
+        outcomes = []
+        with mock.patch.object(host, "_pty_write_lock", ObservedLock()), mock.patch.object(host_module.os, "write", side_effect=partial_write):
+            first, first_errors = self._worker(lambda: outcomes.append(host._write_pty_payload(mock.Mock(), b"AAAA")))
+            self.addCleanup(release.set)
+            self.assertTrue(first_write.wait(2.0))
+            second, second_errors = self._worker(lambda: outcomes.append(host._write_pty_payload(mock.Mock(), b"BBBB")))
+            self.assertTrue(second_attempt.wait(2.0))
+            self.assertEqual(bytes(written), b"A", "second send reached PTY inside first payload")
+            release.set()
+            self._join_worker(first, first_errors)
+            self._join_worker(second, second_errors)
+        self.assertEqual(outcomes, [True, True])
+        self.assertEqual(bytes(written), b"AAAABBBB")
+
+    def test_replay_append_and_fanout_are_atomic_for_new_subscribers(self):
+        host = self._host()
+        appended = threading.Event()
+        subscribing = threading.Event()
+        release = threading.Event()
+        snapshot_sent = threading.Event()
+        fanout = host._fanout_locked
+        send_snapshot = host._send_snapshot_frames
+
+        def paused_fanout(chunk):
+            appended.set()
+            self.assertTrue(release.wait(2.0))
+            fanout(chunk)
+
+        def observed_snapshot(conn, data):
+            send_snapshot(conn, data)
+            snapshot_sent.set()
+
+        with mock.patch.object(host, "_fanout_locked", side_effect=paused_fanout), mock.patch.object(host, "_send_snapshot_frames", side_effect=observed_snapshot):
+            producer, errors = self._worker(lambda: host._record_output(b"once"))
+            self.addCleanup(release.set)
+            self.assertTrue(appended.wait(2.0))
+            peer, conn = socket.socketpair()
+            peer.settimeout(2.0)
+            self.addCleanup(peer.close)
+
+            def subscribe():
+                subscribing.set()
+                host._handle_stream(conn)
+
+            viewer, viewer_errors = self._worker(subscribe)
+            self.assertTrue(subscribing.wait(2.0))
+            release.set()
+            self._join_worker(producer, errors)
+            self.assertTrue(snapshot_sent.wait(2.0))
+            self._end(host)
+            self.assertEqual(self._collect(peer), b"once")
+            self._join_worker(viewer, viewer_errors)
+
+    def test_snapshot_and_subscription_have_one_byte_exact_boundary(self):
+        host = self._host()
+        host._record_output(b"before|")
+        taking_snapshot = threading.Event()
+        producing = threading.Event()
+        release = threading.Event()
+        snapshot = host._replay.snapshot
+
+        def paused_snapshot(limit):
+            taking_snapshot.set()
+            self.assertTrue(release.wait(2.0))
+            return snapshot(limit)
+
+        with mock.patch.object(host._replay, "snapshot", side_effect=paused_snapshot):
+            peer, viewer, viewer_errors = self._stream(host)
+            self.addCleanup(release.set)
+            self.assertTrue(taking_snapshot.wait(2.0))
+
+            def produce():
+                producing.set()
+                host._record_output(b"after|")
+
+            producer, errors = self._worker(produce)
+            self.assertTrue(producing.wait(2.0))
+            release.set()
+            self._join_worker(producer, errors)
+            self._end(host)
+            self.assertEqual(self._collect(peer), b"before|after|")
+            self._join_worker(viewer, viewer_errors)
+
+    def test_final_output_queued_during_snapshot_precedes_exit(self):
+        host = self._host()
+        host._record_output(b"snapshot|")
+        sending = threading.Event()
+        release = threading.Event()
+        send_snapshot = host._send_snapshot_frames
+
+        def paused_send(conn, data):
+            sending.set()
+            self.assertTrue(release.wait(2.0))
+            send_snapshot(conn, data)
+
+        with mock.patch.object(host, "_send_snapshot_frames", side_effect=paused_send):
+            peer, viewer, errors = self._stream(host)
+            self.addCleanup(release.set)
+            self.assertTrue(sending.wait(2.0))
+            host._record_output(b"FINAL|")
+            self._end(host)
+            release.set()
+            self.assertEqual(self._collect(peer), b"snapshot|FINAL|")
+            self._join_worker(viewer, errors)
+        self.assertEqual(host._stream_clients, [])
+
+    def test_late_subscriber_gets_final_replay_then_exit_without_registration(self):
+        host = self._host()
+        host._record_output(b"final replay")
+        self._end(host)
+        peer, viewer, errors = self._stream(host)
+        self.assertEqual(self._collect(peer), b"final replay")
+        self._join_worker(viewer, errors)
+        self.assertEqual(host._stream_clients, [])
+
+    def test_quiet_client_survives_multiple_read_timeouts_then_resumes(self):
+        host = self._host()
+        host._write_token()
+        host._record_output(b"ready|")
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(pathlib.Path(host.config.state_dir, "session-control.sock")))
+        listener.listen(1)
+        listener.settimeout(2.0)
+        self.addCleanup(listener.close)
+        quiet_period = threading.Event()
+        heartbeats = []
+        collected = []
+        send = host_module.send_message
+
+        def observe_send(conn, payload):
+            send(conn, payload)
+            if payload.get("event") == "heartbeat":
+                heartbeats.append(payload)
+                if len(heartbeats) >= 12:
+                    quiet_period.set()
+
+        client = ManagedSessionClient(host.config.state_dir, host.token)
+        with (
+            mock.patch.object(host_module, "STREAM_HEARTBEAT_SECONDS", 0.02),
+            mock.patch.object(host_module, "STREAM_WRITE_TIMEOUT_SECONDS", 0.1),
+            mock.patch.object(client_module, "STREAM_READ_TIMEOUT_SECONDS", 0.12),
+            mock.patch.object(host_module, "send_message", side_effect=observe_send),
+        ):
+            viewer, viewer_errors = self._worker(lambda: host._handle_connection(listener.accept()[0]))
+            consumer, errors = self._worker(lambda: collected.extend(client.stream()))
+            self.assertTrue(quiet_period.wait(2.0), "expected heartbeat traffic during silence")
+            self.assertTrue(consumer.is_alive(), "quiet stream timed out before resumed output")
+            host._record_output(b"resumed|")
+            self._end(host)
+            self._join_worker(consumer, errors)
+            self._join_worker(viewer, viewer_errors)
+        self.assertEqual(b"".join(collected), b"ready|resumed|")
+        self.assertEqual(host._stream_clients, [])
+
+    def test_heartbeat_detects_idle_viewer_disconnect_and_removes_subscription(self):
+        host = self._host()
+        with mock.patch.object(host_module, "STREAM_HEARTBEAT_SECONDS", 0.02):
+            peer, viewer, errors = self._stream(host)
+            reader = FramedReader(peer)
+            self.assertEqual(_read_chunked_snapshot(reader), b"")
+            self.assertEqual(reader.read_message().get("event"), "heartbeat")
+            peer.close()
+            viewer.join(timeout=0.5)
+            self.assertFalse(viewer.is_alive(), "disconnected quiet viewer leaked its worker")
+            self._join_worker(viewer, errors)
+        self.assertEqual(host._stream_clients, [])
+
+    def test_blocked_snapshot_write_times_out_and_removes_subscription(self):
+        host = self._host()
+        host._record_output(b"X" * 65536)
+        peer, conn = socket.socketpair()
+        self.addCleanup(peer.close)
+        conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 1024)
+        with mock.patch.object(host_module, "STREAM_WRITE_TIMEOUT_SECONDS", 0.05):
+            viewer, errors = self._worker(lambda: host._handle_stream(conn))
+            viewer.join(timeout=0.5)
+            self.assertFalse(viewer.is_alive(), "non-reading viewer blocked socket writes indefinitely")
+            self._join_worker(viewer, errors)
+        self.assertEqual(host._stream_clients, [])
+
+    def test_reaper_cannot_finalize_before_owned_group_escalation(self):
+        host = self._host()
+        host._root_pid = 123456
+        host._owned_pgid = host._root_pid
+        host._exit_seen.set()
+        host._pty_eof.set()
+        finalizer_started = threading.Event()
+        finalizers = []
+        signals = []
+
+        def signal_group(pgid, sig):
+            self.assertEqual(pgid, host._owned_pgid)
+            signals.append(sig)
+            if sig == signal.SIGTERM:
+                def finalize():
+                    finalizer_started.set()
+                    host._maybe_finalize()
+                finalizers.append(self._worker(finalize))
+                self.assertTrue(finalizer_started.wait(2.0))
+            self.assertFalse(host._child_exited.is_set(), "host finalized before group escalation")
+
+        with (
+            mock.patch.object(host_module, "TERMINATE_GRACE_SECONDS", 0.0),
+            mock.patch.object(host_module, "_process_group_alive", return_value=True),
+            mock.patch.object(host_module.os, "killpg", side_effect=signal_group),
+        ):
+            host._terminate_group()
+            for thread, errors in finalizers:
+                self._join_worker(thread, errors)
+        self.assertEqual(signals, [signal.SIGTERM, signal.SIGKILL])
+        self.assertTrue(host._child_exited.is_set())
+
+    def test_termination_never_signals_unowned_or_host_process_groups(self):
+        for owned in (None, os.getpgrp(), 999998):
+            with self.subTest(owned=owned):
+                host = self._host()
+                host._root_pid = os.getpgrp()
+                host._owned_pgid = owned
+                host._exit_seen.set()
+                host._pty_eof.set()
+                with mock.patch.object(host_module.os, "killpg") as killpg, mock.patch.object(host_module.os, "kill") as kill:
+                    host._terminate_group()
+                killpg.assert_not_called()
+                kill.assert_not_called()
 
 
 class RemoteLifecycleTests(StateDirMixin, unittest.TestCase):

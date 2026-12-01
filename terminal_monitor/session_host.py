@@ -44,6 +44,8 @@ SESSION_TOKEN_NAME = "session-token"
 SESSION_SOCKET_NAME = "session-control.sock"
 SCHEMA_VERSION = 1
 STREAM_QUEUE_MAX_ITEMS = 64
+STREAM_HEARTBEAT_SECONDS = 20.0
+STREAM_WRITE_TIMEOUT_SECONDS = 2.0
 TERMINATE_GRACE_SECONDS = 5.0
 # Bounded grace for in-flight control connections to flush their final frame
 # (notably the stream "exit" event) before the host process exits.
@@ -91,6 +93,19 @@ def _pid_alive(pid: int | None) -> bool:
         return False
     try:
         os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+def _process_group_alive(pgid: int) -> bool:
+    """Probe an already-owned group, even after its leader has been reaped."""
+    try:
+        os.killpg(pgid, 0)
     except ProcessLookupError:
         return False
     except PermissionError:
@@ -265,7 +280,10 @@ class SessionHost:
         self._replay = ReplayBuffer(capacity_bytes=int(config.replay_bytes))
         self._replay_lock = threading.Lock()
         self._master_fd: int | None = None
+        self._pty_write_lock = threading.Lock()
         self._root_pid: int | None = None
+        # pty.fork creates a dedicated session/process group owned by this host.
+        self._owned_pgid: int | None = None
         self._exit_code: int | None = None
         # _exit_seen: waitpid() observed child death (authoritative liveness).
         self._exit_seen = threading.Event()
@@ -273,7 +291,8 @@ class SessionHost:
         self._pty_eof = threading.Event()
         # _child_exited: session fully finalized (drained + metadata written).
         self._child_exited = threading.Event()
-        self._finalize_lock = threading.Lock()
+        # Defer finalization until termination completes, including reentrant finalization.
+        self._finalize_lock = threading.RLock()
         self._finalized = False
         self._shutdown = threading.Event()
         self._stream_clients: list[queue.Queue[bytes | None]] = []
@@ -397,6 +416,7 @@ class SessionHost:
             return 2
 
         self._root_pid = pid
+        self._owned_pgid = pid
         self._master_fd = master
         with contextlib.suppress(OSError, ValueError):
             os.set_blocking(master, False)
@@ -432,10 +452,10 @@ class SessionHost:
         with self._finalize_lock:
             if self._finalized:
                 return
-            self._child_exited.set()
-            self._shutdown.set()
             budget = max(1, int(self.config.replay_bytes))
             with self._stream_lock:
+                self._child_exited.set()
+                self._shutdown.set()
                 for watch in list(self._stream_clients):
                     self._enqueue_stream_end_locked(watch, budget)
             try:
@@ -505,10 +525,11 @@ class SessionHost:
         return pid, master
 
     def _close_master(self) -> None:
-        if self._master_fd is not None:
-            with _suppress():
-                os.close(self._master_fd)
-            self._master_fd = None
+        with self._pty_write_lock:
+            if self._master_fd is not None:
+                with _suppress():
+                    os.close(self._master_fd)
+                self._master_fd = None
 
     # -- PTY reading ---------------------------------------------------
     def _pty_reader_loop(self) -> None:
@@ -538,10 +559,7 @@ class SessionHost:
                 break
             if not chunk:
                 break
-            with self._replay_lock:
-                self._replay.append(chunk)
-            self.last_output_at = now_iso()
-            self._fanout(chunk)
+            self._record_output(chunk)
         with _suppress():
             sel.close()
         # Every exit path leaves nothing readable: EOF/EIO (drained by
@@ -627,6 +645,15 @@ class SessionHost:
         with _suppress():
             watch.put_nowait(None)
 
+    def _record_output(self, chunk: bytes) -> None:
+        # Lock replay before streams so subscriptions cannot duplicate in-flight output.
+        with self._replay_lock, self._stream_lock:
+            if self._child_exited.is_set():
+                return
+            self._replay.append(chunk)
+            self.last_output_at = now_iso()
+            self._fanout_locked(chunk)
+
     def _fanout(self, chunk: bytes) -> None:
         """Deliver output to viewers, coalescing instead of dropping laggards.
 
@@ -638,10 +665,13 @@ class SessionHost:
         newest-wins buffer capped at the replay budget, so memory stays bounded
         while the byte stream stays gap-free at the tail.
         """
-        budget = max(1, int(self.config.replay_bytes))
         with self._stream_lock:
-            for watch in list(self._stream_clients):
-                self._enqueue_stream_chunk_locked(watch, chunk, budget)
+            self._fanout_locked(chunk)
+
+    def _fanout_locked(self, chunk: bytes) -> None:
+        budget = max(1, int(self.config.replay_bytes))
+        for watch in list(self._stream_clients):
+            self._enqueue_stream_chunk_locked(watch, chunk, budget)
 
     # -- control plane -------------------------------------------------
     def _accept_loop(self, listener: socket.socket) -> None:
@@ -872,26 +902,28 @@ class SessionHost:
 
     def _write_pty_payload(self, conn: socket.socket, payload: bytes) -> bool:
         """Write a fully validated payload to the PTY; report errors to the peer."""
-        if self._master_fd is None or self._child_exited.is_set():
-            self._send_error(conn, "E_SESSION_STALE: Managed session metadata exists but no authenticated live host is available.")
-            return False
-        try:
-            # PTY master is non-blocking; retry briefly on EAGAIN.
-            view = memoryview(payload)
-            deadline = time.monotonic() + 5.0
-            while view:
-                try:
-                    written = os.write(self._master_fd, view)
-                    view = view[written:]
-                except BlockingIOError:
-                    if time.monotonic() >= deadline:
-                        self._send_error(conn, "E_SESSION_PROTOCOL_INVALID: PTY input buffer is full.")
-                        return False
-                    time.sleep(0.01)
-        except OSError as exc:
-            self._send_error(conn, f"E_SESSION_STALE: cannot write to managed session: {exc}")
-            return False
-        return True
+        # Serialize all partial writes so logical payloads cannot interleave.
+        with self._pty_write_lock:
+            if self._master_fd is None or self._child_exited.is_set():
+                self._send_error(conn, "E_SESSION_STALE: Managed session metadata exists but no authenticated live host is available.")
+                return False
+            try:
+                # PTY master is non-blocking; retry briefly on EAGAIN.
+                view = memoryview(payload)
+                deadline = time.monotonic() + 5.0
+                while view:
+                    try:
+                        written = os.write(self._master_fd, view)
+                        view = view[written:]
+                    except BlockingIOError:
+                        if time.monotonic() >= deadline:
+                            self._send_error(conn, "E_SESSION_PROTOCOL_INVALID: PTY input buffer is full.")
+                            return False
+                        time.sleep(0.01)
+            except OSError as exc:
+                self._send_error(conn, f"E_SESSION_STALE: cannot write to managed session: {exc}")
+                return False
+            return True
 
     def _handle_resize(self, conn: socket.socket, request: dict[str, Any]) -> None:
         try:
@@ -914,30 +946,28 @@ class SessionHost:
 
     def _handle_stream(self, conn: socket.socket) -> None:
         stream_q: queue.Queue[bytes | None] = queue.Queue(maxsize=STREAM_QUEUE_MAX_ITEMS)
-        with self._stream_lock:
-            self._stream_clients.append(stream_q)
+        with self._replay_lock, self._stream_lock:
+            initial = self._replay.snapshot(self.config.replay_bytes)
+            if self._child_exited.is_set():
+                # Finalized sessions must enqueue an exit for late subscribers too.
+                stream_q.put_nowait(None)
+            else:
+                self._stream_clients.append(stream_q)
         try:
-            conn.settimeout(None)
-            initial = self._replay_snapshot(self.config.replay_bytes)
+            conn.settimeout(STREAM_WRITE_TIMEOUT_SECONDS)
             try:
                 self._send_snapshot_frames(conn, initial)
-                if self._child_exited.is_set():
-                    send_message(conn, {"event": "exit", "exit_code": self._exit_code})
-                    return
             except (OSError, SessionProtocolError):
                 return
+            # Drain output queued during the snapshot before sending the exit sentinel.
             while True:
                 try:
-                    item = stream_q.get(timeout=60.0)
+                    item = stream_q.get(timeout=STREAM_HEARTBEAT_SECONDS)
                 except queue.Empty:
-                    # Keep-alive tick; drop if peer gone.
+                    # Empty sends cannot keep idle readers alive or detect disconnected viewers.
                     try:
-                        conn.sendall(b"")
-                    except OSError:
-                        break
-                    if self._child_exited.is_set():
-                        with contextlib.suppress(OSError, SessionProtocolError, ValueError):
-                            send_message(conn, {"event": "exit", "exit_code": self._exit_code})
+                        send_message(conn, {"event": "heartbeat"})
+                    except (OSError, SessionProtocolError):
                         break
                     continue
                 if item is None:
@@ -972,37 +1002,33 @@ class SessionHost:
         self._terminate_group()
 
     def _terminate_group(self) -> None:
-        pid = self._root_pid
-        if pid is None:
-            self._exit_code = 1 if self._exit_code is None else self._exit_code
-            self._exit_seen.set()
+        # Defer finalization until descendants outliving the leader have been escalated.
+        with self._finalize_lock:
+            if self._finalized:
+                return
+            pid = self._root_pid
+            if pid is None:
+                self._exit_code = 1 if self._exit_code is None else self._exit_code
+                self._exit_seen.set()
+                self._shutdown.set()
+                self._maybe_finalize()
+                return
+            pgid = self._owned_pgid
+            # Never signal a reused leader PID or the host's own group.
+            if pgid is not None and pgid == pid and pgid > 0 and pgid != os.getpgrp():
+                with contextlib.suppress(OSError):
+                    os.killpg(pgid, signal.SIGTERM)
+                deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
+                while time.monotonic() < deadline and _process_group_alive(pgid):
+                    time.sleep(0.05)
+                if _process_group_alive(pgid):
+                    with contextlib.suppress(OSError):
+                        os.killpg(pgid, signal.SIGKILL)
+            # Reader/reaper events are set before acquiring the finalization lock.
+            self._exit_seen.wait(timeout=REAPER_HANDOFF_SECONDS)
+            self._pty_eof.wait(timeout=REAPER_HANDOFF_SECONDS)
             self._shutdown.set()
             self._maybe_finalize()
-            return
-        try:
-            os.killpg(pid, signal.SIGTERM)
-        except (ProcessLookupError, PermissionError, OSError):
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGTERM)
-        deadline = time.monotonic() + TERMINATE_GRACE_SECONDS
-        while time.monotonic() < deadline and _pid_alive(pid):
-            time.sleep(0.05)
-        if _pid_alive(pid):
-            try:
-                os.killpg(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                with contextlib.suppress(OSError):
-                    os.kill(pid, signal.SIGKILL)
-        # Let the reaper record the exit code and the reader drain the final
-        # output before shutdown forces finalization. Without this wait the
-        # terminating thread can reach _finalize() first and persist
-        # "stopped" with no exit code even though the child is already dead.
-        self._exit_seen.wait(timeout=REAPER_HANDOFF_SECONDS)
-        self._pty_eof.wait(timeout=REAPER_HANDOFF_SECONDS)
-        # Unblock shutdown unconditionally so a wedged child cannot hang
-        # termination.
-        self._shutdown.set()
-        self._maybe_finalize()
 
 
 class _SuppressSend:

@@ -16,6 +16,7 @@ from typing import Any
 from .backends import run_command
 from .config import MonitorConfig
 from .gitinfo import GitStatus
+from .safety import _contains_positive_npm_publication
 from .state import StateFileError, TaskState, _atomic_json_write, now_iso
 from .types import CheckClassification, MergeGateResult
 
@@ -112,7 +113,7 @@ class PullRequestStateMachine:
             self._stage = "TASK_RECEIVED"
             return self._stage
         number = int(pr["number"])
-        if self.seen_pr_number != number and self._stage == "TASK_RECEIVED":
+        if self.seen_pr_number != number and self._stage == "TASK_RECEIVED" and str(pr.get("state", "")).upper() != "MERGED":
             self.seen_pr_number = number
             self._stage = "PR_CREATED"
             return self._stage
@@ -151,6 +152,7 @@ def evaluate_final_state(evidence: dict[str, Any]) -> FinalVerificationReport:
     """
     checks = {
         "pr_merged": bool(evidence.get("pr_merged")),
+        "merge_incorporated": bool(evidence.get("merge_incorporated")),
         "checks_exact_head": bool(evidence.get("checks_green")) and bool(evidence.get("pr_head")) and evidence.get("pr_head") == evidence.get("checked_head"),
         "heads_synchronized": bool(evidence.get("local_head")) and evidence.get("local_head") == evidence.get("main_head") == evidence.get("origin_main_head"),
         "worktree_clean": bool(evidence.get("worktree_clean")),
@@ -210,7 +212,10 @@ def collect_final_evidence(project_dir: str, state: TaskState, pr_number: int | 
 
     local_ok, local_head, _ = _command_result(["git", "rev-parse", "HEAD"], project_dir)
     main_ok, main_head, _ = _command_result(["git", "rev-parse", "main"], project_dir)
-    origin_ok, origin_main_head, _ = _command_result(["git", "rev-parse", "origin/main"], project_dir)
+    origin_ok, origin_output, _ = _command_result(["git", "ls-remote", "--exit-code", "origin", "refs/heads/main"], project_dir)
+    origin_fields = origin_output.split()
+    origin_ok = origin_ok and len(origin_fields) == 2 and origin_fields[1] == "refs/heads/main" and bool(re.fullmatch(r"[0-9a-fA-F]{40}", origin_fields[0]))
+    origin_main_head = origin_fields[0] if origin_ok else ""
     if not local_ok:
         errors.append("local_head_query_failed")
     if not main_ok:
@@ -228,7 +233,7 @@ def collect_final_evidence(project_dir: str, state: TaskState, pr_number: int | 
     pr_ok = False
     if pr_ref and shutil.which("gh"):
         code, output, _error = run_command(
-            ["gh", "pr", "view", pr_ref, "--json", "state,headRefOid,statusCheckRollup"],
+            ["gh", "pr", "view", pr_ref, "--json", "state,headRefOid,statusCheckRollup,mergeCommit"],
             cwd=project_dir,
         )
         if code == 0:
@@ -245,6 +250,19 @@ def collect_final_evidence(project_dir: str, state: TaskState, pr_number: int | 
         errors.append("pr_reference_missing")
     if not pr_ok:
         unknown.extend(["pr_merged", "checks_exact_head"])
+    merge_incorporated = False
+    merge_commit = pr_data.get("mergeCommit")
+    merge_oid = str(merge_commit.get("oid") or "") if isinstance(merge_commit, dict) else ""
+    if pr_ok and str(pr_data.get("state", "")).upper() == "MERGED":
+        if re.fullmatch(r"[0-9a-fA-F]{40}", merge_oid):
+            merge_code, _, _ = run_command(["git", "merge-base", "--is-ancestor", merge_oid, "main"], cwd=project_dir)
+            merge_incorporated = merge_code == 0
+            if merge_code not in (0, 1):
+                errors.append("merge_ancestry_query_failed")
+                unknown.append("merge_incorporated")
+        else:
+            errors.append("merge_commit_missing")
+            unknown.append("merge_incorporated")
     rollup = list(pr_data.get("statusCheckRollup") or [])
     conclusions = [str(item.get("conclusion") or item.get("state") or "").lower() for item in rollup]
     checks_green = bool(pr_ok) and bool(rollup) and all(item in {"success", "neutral", "skipped"} for item in conclusions)
@@ -291,21 +309,17 @@ def collect_final_evidence(project_dir: str, state: TaskState, pr_number: int | 
         unknown.append("no_new_tag_or_release")
     no_new_tag_or_release = bool(baseline_known and tags_ok and releases_ok and tags_now == tags_before and releases_now == releases_before)
 
-    publish_code, publish_output, publish_error = run_command(["pgrep", "-af", r"(?:^|/)(?:npm|pnpm|yarn)(?:\s|$)"])
+    publish_code, publish_output, _publish_error = run_command(["ps", "-axo", "pid=,command="])
     publish_processes = []
     for line in publish_output.splitlines():
         parts = line.split(None, 1)
         command = parts[1] if len(parts) == 2 else line
         executable = command.split(None, 1)[0] if command else ""
-        if Path(executable).name in {"npm", "pnpm", "yarn"} and re.search(r"\bpublish\b", command):
+        command = re.sub(r"\b(npm|pnpm|yarn)(?:-cli)?\.c?js\b", r"\1", command)
+        if Path(executable).name in {"npm", "pnpm", "yarn", "node", "nodejs"} and _contains_positive_npm_publication(command):
             publish_processes.append(line)
-    # pgrep exit 1 with empty stderr means "no match" (verified clean).
-    # Exit 0 means matches found (check for publish). Any other code, or
-    # stderr output, means the query itself failed -> unknown.
     if publish_code == 0:
         no_publish_process = not publish_processes
-    elif publish_code == 1 and not publish_error:
-        no_publish_process = True
     else:
         errors.append("publish_process_query_failed")
         unknown.append("no_publish_process")
@@ -352,6 +366,8 @@ def collect_final_evidence(project_dir: str, state: TaskState, pr_number: int | 
     evidence_complete = not errors
     return {
         "pr_merged": bool(pr_ok) and str(pr_data.get("state", "")).upper() == "MERGED",
+        "merge_incorporated": merge_incorporated,
+        "merge_commit": merge_oid,
         "pr_head": head,
         "checked_head": head if (pr_ok and rollup) else "",
         "checks_green": checks_green,
@@ -417,7 +433,7 @@ def get_current_pr_snapshot(project_dir: str, reference: str = "") -> dict[str, 
     command = ["gh", "pr", "view"]
     if reference:
         command.append(reference)
-    command.extend(["--json", "number,state,headRefOid,statusCheckRollup"])
+    command.extend(["--json", "number,state,headRefOid,statusCheckRollup,baseRefName"])
     code, output, _ = run_command(command, cwd=project_dir)
     if code != 0:
         return None
@@ -492,14 +508,16 @@ def verify_merge_gate(project_dir: str, pr_number: int, expected_head: str) -> M
         pr = json.loads(output)
     except (json.JSONDecodeError, TypeError) as exc:
         return {"ok": False, "reason": "invalid_github_response", "detail": str(exc)}
+    if not isinstance(pr, dict):
+        return {"ok": False, "reason": "invalid_github_response", "detail": "PR response must be an object"}
+    actual_head = str(pr.get("headRefOid", ""))
+    if actual_head != expected_head:
+        return {"ok": False, "reason": "head_mismatch", "expected_head": expected_head, "actual_head": actual_head, "pr": pr}
     state = str(pr.get("state", "")).upper()
     if state == "MERGED":
-        return {"ok": True, "reason": "already_merged", "pr": pr, "head": pr.get("headRefOid", ""), "checks": []}
+        return {"ok": True, "reason": "already_merged", "pr": pr, "head": actual_head, "checks": []}
     if state != "OPEN":
         return {"ok": False, "reason": "pr_not_open", "state": state, "pr": pr}
-    actual_head = str(pr.get("headRefOid", ""))
-    if not expected_head or actual_head != expected_head:
-        return {"ok": False, "reason": "head_mismatch", "expected_head": expected_head, "actual_head": actual_head, "pr": pr}
     checks = [classify_check_result(check) for check in pr.get("statusCheckRollup") or []]
     if not checks:
         return {"ok": False, "reason": "checks_missing", "head": actual_head, "checks": checks, "pr": pr}

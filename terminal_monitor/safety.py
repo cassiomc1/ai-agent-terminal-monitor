@@ -117,7 +117,7 @@ HIGH_RISK_ACTION_MARKERS = (
     "publish release",
 )
 NPM_PUBLICATION_PATTERNS = (
-    re.compile(r"\bnpm\s+(?:publish|unpublish|version)\b", re.IGNORECASE),
+    re.compile(r"\b(?:npm|pnpm|yarn)(?:\s+--?[^\s;&|]+(?:\s+(?!-)[^\s;&|]+)?)*\s+(?:publish|unpublish|version)\b", re.IGNORECASE),
     re.compile(r"\b(?:publish|unpublish|version)\s+(?:the\s+)?(?:package\s+)?to\s+npm\b", re.IGNORECASE),
 )
 NPM_NEGATION_PATTERN = re.compile(
@@ -138,8 +138,8 @@ def _contains_positive_npm_publication(action: str) -> bool:
 def classify_action_risk(action: str, *, npm_publish_allowed: bool = False) -> str:
     """Return safe, attention, or blocked for a proposed external action."""
     low = action.lower()
-    if not npm_publish_allowed and _contains_positive_npm_publication(action):
-        return "blocked"
+    if _contains_positive_npm_publication(action):
+        return "attention" if npm_publish_allowed else "blocked"
     for marker in HIGH_RISK_ACTION_MARKERS:
         if marker in low:
             if marker.startswith("npm ") and not _contains_positive_npm_publication(action):

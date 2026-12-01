@@ -189,8 +189,11 @@ def _monitor_process_matches(pid: int | str | None, state_dir: str | Path) -> bo
     code, output, _ = run_command(["ps", "-p", str(pid), "-o", "command="])
     if code != 0:
         return False
-    command = output.lower()
-    if not any(marker in command for marker in ("terminal_monitor", "terminal-monitor", "supervisor.py")):
+    try:
+        command = shlex.split(output)
+    except ValueError:
+        return False
+    if _monitor_command_args(command) is None:
         return False
     state_path = Path(state_dir).resolve()
     explicit_dir = _extract_state_dir_arg(output)
@@ -199,12 +202,6 @@ def _monitor_process_matches(pid: int | str | None, state_dir: str | Path) -> bo
             return Path(explicit_dir).resolve() == state_path
         except OSError:
             return False
-    state_candidates = {
-        str(state_path).lower(),
-        str(state_path.name).lower(),
-    }
-    if any(candidate and candidate in command for candidate in state_candidates):
-        return True
     try:
         lock = json.loads((state_path / "monitor.pid").read_text(encoding="utf-8"))
         if isinstance(lock, dict) and lock.get("pid") is not None:
@@ -234,26 +231,28 @@ def stop_monitor(state_dir: str | Path, *, reason: str = "cli_stop") -> dict[str
     return result
 
 
-def _is_trusted_resume_command(command: list[str], state_path: Path) -> bool:
-    """Validate an argv list before re-launching a supervisor via Popen."""
-    if not command or any(not isinstance(item, str) or not item.strip() for item in command):
-        return False
+def _monitor_command_args(command: list[str]) -> tuple[bool, list[str]] | None:
+    if not command or any(not isinstance(item, str) or not item.strip() or "\x00" in item for item in command):
+        return None
     exe_name = Path(command[0]).name.lower()
     if exe_name in {"terminal-monitor", "terminal-monitor-supervise"}:
-        supervise_entrypoint = exe_name == "terminal-monitor-supervise"
-        rest = command[1:]
-    elif re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?", exe_name):
+        return exe_name == "terminal-monitor-supervise", command[1:]
+    if re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?", exe_name):
         if len(command) >= 3 and command[1] == "-m" and command[2] in {"terminal_monitor", "terminal_monitor.supervise"}:
-            supervise_entrypoint = command[2] == "terminal_monitor.supervise"
-            rest = command[3:]
-        elif len(command) >= 2 and not command[1].startswith("-") and Path(command[1]).name.lower() in {"terminal_monitor.py", "supervisor.py"}:
-            supervise_entrypoint = Path(command[1]).name.lower() == "supervisor.py"
-            rest = command[2:]
-        else:
-            return False
-    else:
-        return False
+            return command[2] == "terminal_monitor.supervise", command[3:]
+        if len(command) >= 2 and not command[1].startswith("-"):
+            script_name = Path(command[1]).name.lower()
+            if script_name in {"terminal_monitor.py", "supervisor.py", "terminal-monitor", "terminal-monitor-supervise"}:
+                return script_name in {"supervisor.py", "terminal-monitor-supervise"}, command[2:]
+    return None
 
+
+def _is_trusted_resume_command(command: list[str], state_path: Path) -> bool:
+    """Validate an argv list before re-launching a supervisor via Popen."""
+    parsed = _monitor_command_args(command)
+    if parsed is None:
+        return False
+    supervise_entrypoint, rest = parsed
     if not supervise_entrypoint and not any(token in {"supervise", "--supervise", "-S"} for token in rest):
         return False
 
@@ -288,9 +287,9 @@ def resume_monitor(state_dir: str | Path, *, project_dir: str = ".") -> dict[str
     except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
         return {"ok": False, "action": "resume", "error": f"launch metadata unavailable: {exc}"}
     raw_command = metadata.get("command") if isinstance(metadata, dict) else None
-    command = [item for item in raw_command if isinstance(item, str)] if isinstance(raw_command, list) else []
-    if len(command) != len(raw_command or []) or not _is_trusted_resume_command(command, state_path):
+    if not isinstance(raw_command, list) or not _is_trusted_resume_command(raw_command, state_path):
         return {"ok": False, "action": "resume", "error": "refusing untrusted monitor launch metadata"}
+    command = raw_command
     with contextlib.suppress(OSError):
         (state_path / "stop").unlink()
     try:

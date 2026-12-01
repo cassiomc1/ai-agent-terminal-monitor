@@ -283,6 +283,8 @@ class TerminalMonitor:
                 return
         except (OSError, ValueError, RuntimeError):
             pass
+        if self.config.dry_run:
+            return
         # Only start a new child when no healthy session is present.
         try:
             self.managed_identity = start_managed(
@@ -619,6 +621,16 @@ class TerminalMonitor:
                 detail="terminal reports message queued",
                 observed_state=observed_state,
             )
+            self.session_tracker.interaction_history = normalize_snapshot(history)
+            self.session_tracker.interaction_history_len = len(history)
+            self.task_state = replace(self.task_state, interaction_marker=self.session_tracker.interaction_history)
+            self.task_state.save(self.task_state_path)
+        elif (
+            latest and latest.get("status") == "queued"
+            and latest.get("detail") == "terminal reports message queued"
+            and segment and not re.search(r"(?im)^\s*QUEUED\s*$", segment)
+        ):
+            self._transition_attempt(attempt_id, "accepted", detail="post-queue terminal output observed", observed_state=observed_state)
         elif latest and latest.get("status") == "accepted" and segment:
             self._transition_attempt(
                 attempt_id,
@@ -963,6 +975,8 @@ class TerminalMonitor:
         metadata.update({
             "number": pr_snapshot.get("number"),
             "head": pr_snapshot.get("headRefOid"),
+            "state": pr_snapshot.get("state"),
+            "base": pr_snapshot.get("baseRefName"),
             "checkClassifications": classifications,
         })
         if stage == "CI_RETRY_REQUIRED":
@@ -1007,9 +1021,16 @@ class TerminalMonitor:
         return None
 
     def _check_branch_safety(self, ctx: StepContext) -> tuple[int | None, str] | None:
+        expected_branch = self.task_state.expected_branch
+        if (
+            self.task_state.last_known_stage == "POST_MERGE_VERIFY"
+            and str(self.task_state.pr.get("state", "")).upper() == "MERGED"
+            and self.task_state.pr.get("base") == ctx.git_status.branch
+        ):
+            expected_branch = ctx.git_status.branch
         repository_safety = evaluate_repository_safety(
             ctx.git_status,
-            expected_branch=self.task_state.expected_branch,
+            expected_branch=expected_branch,
             protected_branches=self.config.protected_branches,
         )
         ctx.repository_safety = repository_safety
@@ -1207,7 +1228,8 @@ class TerminalMonitor:
         merge_required = self.config.supervise and self.task_state.required_outcome.lower() == "merged"
         if merge_required and self.task_state.last_known_stage != "POST_MERGE_VERIFY":
             self.log(f"WAIT completion_text_before_required_stage stage={self.task_state.last_known_stage}")
-            return None, f"WAITING_FOR_REQUIRED_OUTCOME stage={self.task_state.last_known_stage}"
+            ctx.state = "idle"
+            return None
         if merge_required:
             evidence = collect_final_evidence(self.config.project_dir, self.task_state)
             report = evaluate_final_state(evidence)
@@ -1323,6 +1345,16 @@ class TerminalMonitor:
         if ctx.state == "permission":
             payload = self.profile.auto_permission_payload if self.config.auto_allow_permissions else None
             reason = "permission"
+            if payload is not None:
+                allowed, policy_reason = self.policy.authorize_action(
+                    ctx.snapshot,
+                    unsafe_phrases=tuple(dict.fromkeys([*UNSAFE_PHRASES, *self.config.unsafe_phrases])),
+                    npm_publish_allowed=self.task_state.npm_publish_allowed,
+                )
+                if not allowed:
+                    self._record_policy_decision(ctx.snapshot, "blocked", policy_reason)
+                    payload = None
+                    reason = "policy_conflict"
         elif ctx.state == "question":
             payload = decide_question(ctx.history, self.profile)
             reason = "question"
@@ -1330,7 +1362,7 @@ class TerminalMonitor:
             payload = generate_smart_nudge(ctx.git_status, self.config.continue_text)
             reason = "smart_nudge"
 
-        if payload and (self.policy.objective or self.policy.prohibitions):
+        if payload and ctx.state != "permission" and (self.policy.objective or self.policy.prohibitions):
             try:
                 payload = self.policy.compose(payload, self.task_state.last_known_stage)
             except ValueError as exc:
