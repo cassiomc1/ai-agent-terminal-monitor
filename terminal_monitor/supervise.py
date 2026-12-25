@@ -8,11 +8,12 @@ depends on a checkout-local file path.
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from dataclasses import replace
 
-from .cli import _create_share, _has_cli_flag, _require_supported_python, build_parser, config_from_args
+from .cli import _has_cli_flag, _require_supported_python, _run_share, build_parser, config_from_args
 from .config import DEFAULT_STATE_DIR, validate_managed_config
 from .monitor import TerminalMonitor
 from .state import enable_debug_log
@@ -61,16 +62,12 @@ def main(argv: list[str] | None = None) -> int:
     monitor = TerminalMonitor(config)
 
     if remote_provider in ("shell-online", "shell.online", "shell_online") and not config.dry_run:
-        try:
-            from .shell_online import ShellOnlineProvider
-
-            share_result = _create_share(ShellOnlineProvider(), monitor.state_dir)
-            print("Remote view: read-only")
-            print(f"Encrypted: {'yes' if share_result.share.encrypted else 'no'}")
-            print(f"URL: {share_result.share.share_url}")
-            print(f"Browser password: {share_result.browser_password}")
-        except (RuntimeError, ValueError, OSError) as exc:
-            print(f"REMOTE_PROVIDER_ERROR: {exc}", file=sys.stderr)
+        share_args = argparse.Namespace(
+            state_dir=monitor.state_dir,
+            project_dir=config.project_dir,
+            provider=remote_provider,
+        )
+        _run_share(share_args, config)
 
     return monitor.run()
 
