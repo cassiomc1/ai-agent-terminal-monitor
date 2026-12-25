@@ -412,6 +412,8 @@ class ManagedSessionClient:
         return resp
 
     def status(self, *, allow_metadata_fallback: bool = True) -> ManagedSessionStatus:
+        if self._closed:
+            raise ValueError("E_SESSION_STALE: client is closed")
         try:
             resp = self._request({"op": "status"})
         except (ConnectionError, OSError, SessionProtocolError, ValueError) as exc:
@@ -452,6 +454,8 @@ class ManagedSessionClient:
 
     def snapshot(self, limit_bytes: int = 512 * 1024) -> bytes:
         """Fetch replay via chunked transfer; each frame stays under 64 KiB."""
+        if self._closed:
+            raise ValueError("E_SESSION_STALE: client is closed")
         _, _, socket_path = _state_paths(self._state_dir)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(30.0)
@@ -561,6 +565,8 @@ class ManagedSessionClient:
 
     def stream(self) -> Iterator[bytes]:
         """Yield replay snapshot then live output until the child exits."""
+        if self._closed:
+            raise ValueError("E_SESSION_STALE: client is closed")
         _, _, socket_path = _state_paths(self._state_dir)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         sock.settimeout(10.0)
@@ -586,8 +592,8 @@ class ManagedSessionClient:
                     if not isinstance(raw, str) or not raw:
                         break
                     try:
-                        yield base64.b64decode(raw.encode("ascii"))
-                    except (binascii.Error, ValueError):
+                        yield base64.b64decode(raw.encode("ascii"), validate=True)
+                    except (binascii.Error, ValueError, UnicodeEncodeError):
                         break
                 elif kind == "heartbeat":
                     continue

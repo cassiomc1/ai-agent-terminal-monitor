@@ -311,12 +311,17 @@ def collect_final_evidence(project_dir: str, state: TaskState, pr_number: int | 
 
     publish_code, publish_output, _publish_error = run_command(["ps", "-axo", "pid=,command="])
     publish_processes = []
+    publish_executables = {"npm", "pnpm", "yarn", "bun", "node", "nodejs"}
     for line in publish_output.splitlines():
         parts = line.split(None, 1)
         command = parts[1] if len(parts) == 2 else line
-        executable = command.split(None, 1)[0] if command else ""
-        command = re.sub(r"\b(npm|pnpm|yarn)(?:-cli)?\.c?js\b", r"\1", command)
-        if Path(executable).name in {"npm", "pnpm", "yarn", "node", "nodejs"} and _contains_positive_npm_publication(command):
+        tokens = command.split()
+        executable = Path(tokens[0]).name if tokens else ""
+        if executable in {"env", "corepack"}:
+            wrapped = next((Path(tok).name for tok in tokens[1:] if not tok.startswith("-") and "=" not in tok), "")
+            executable = wrapped
+        normalized_command = re.sub(r"\b(npm|pnpm|yarn|bun)(?:-cli)?\.c?js\b", r"\1", command)
+        if executable in publish_executables and _contains_positive_npm_publication(normalized_command):
             publish_processes.append(line)
     if publish_code == 0:
         no_publish_process = not publish_processes
@@ -333,25 +338,31 @@ def collect_final_evidence(project_dir: str, state: TaskState, pr_number: int | 
         npm_unchanged = True
         npm_verified = True
     else:
+        package: dict[str, Any] | None = None
         try:
-            package = json.loads(package_json.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, KeyError):
-            package = {}
-        if package.get("private"):
+            loaded_pkg = json.loads(package_json.read_text(encoding="utf-8"))
+            if isinstance(loaded_pkg, dict):
+                package = loaded_pkg
+            else:
+                errors.append("npm_package_json_invalid")
+                unknown.append("npm_registry_unchanged")
+        except (OSError, json.JSONDecodeError):
+            errors.append("npm_package_json_invalid")
+            unknown.append("npm_registry_unchanged")
+        if package is not None and package.get("private"):
             npm_unchanged = True
             npm_verified = True
-        elif expected_npm is None or (isinstance(expected_npm, str) and not expected_npm.strip()):
+        elif package is not None and (expected_npm is None or (isinstance(expected_npm, str) and not expected_npm.strip())):
             errors.append("npm_baseline_missing_or_unknown")
             unknown.append("npm_registry_unchanged")
             npm_unchanged = False
-        else:
-            try:
-                package_name = str(package["name"])
-            except KeyError:
+        elif package is not None:
+            raw_name = package.get("name")
+            package_name = str(raw_name).strip() if isinstance(raw_name, str) and raw_name.strip() else ""
+            if not package_name:
                 errors.append("npm_package_name_missing")
                 unknown.append("npm_registry_unchanged")
-                package_name = ""
-            if package_name:
+            else:
                 npm_ok, current_npm, _ = _command_result(["npm", "view", package_name, "version"], project_dir)
                 if not npm_ok or not current_npm:
                     errors.append("npm_registry_query_failed")
@@ -391,8 +402,10 @@ def capture_safety_baseline(project_dir: str) -> dict[str, Any]:
     if shutil.which("gh"):
         code, output, _ = run_command(["gh", "release", "list", "--limit", "100", "--json", "tagName"], cwd=project_dir)
         if code == 0:
-            with contextlib.suppress(json.JSONDecodeError, TypeError):
-                releases = [str(item["tagName"]) for item in json.loads(output)]
+            with contextlib.suppress(json.JSONDecodeError, TypeError, KeyError):
+                parsed = json.loads(output)
+                if isinstance(parsed, list):
+                    releases = [str(item["tagName"]) for item in parsed if isinstance(item, dict) and item.get("tagName")]
     baseline: dict[str, Any] = {
         "safetyBaselineCaptured": True,
         "tagsBefore": tags,
@@ -402,7 +415,7 @@ def capture_safety_baseline(project_dir: str) -> dict[str, Any]:
     if package_json.is_file() and shutil.which("npm"):
         with contextlib.suppress(OSError, json.JSONDecodeError, KeyError):
             package = json.loads(package_json.read_text(encoding="utf-8"))
-            if not package.get("private"):
+            if isinstance(package, dict) and not package.get("private") and package.get("name"):
                 version = _command_value(["npm", "view", str(package["name"]), "version"], project_dir)
                 baseline["npmVersionBefore"] = version
     return baseline
@@ -511,7 +524,7 @@ def verify_merge_gate(project_dir: str, pr_number: int, expected_head: str) -> M
     if not isinstance(pr, dict):
         return {"ok": False, "reason": "invalid_github_response", "detail": "PR response must be an object"}
     actual_head = str(pr.get("headRefOid", ""))
-    if actual_head != expected_head:
+    if actual_head.lower() != expected_head.lower():
         return {"ok": False, "reason": "head_mismatch", "expected_head": expected_head, "actual_head": actual_head, "pr": pr}
     state = str(pr.get("state", "")).upper()
     if state == "MERGED":

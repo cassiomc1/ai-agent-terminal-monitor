@@ -147,7 +147,8 @@ def extract_todo_progress(history: str, *, session_history: str = "", profile: A
             if norm_key == existing_key:
                 found_match = existing_key
                 break
-            if norm_key.startswith(existing_key) or existing_key.startswith(norm_key):
+            shorter, longer = (norm_key, existing_key) if len(norm_key) <= len(existing_key) else (existing_key, norm_key)
+            if longer.startswith(shorter) and not (shorter[-1].isdigit() and longer[len(shorter)].isdigit()):
                 found_match = existing_key
                 break
 

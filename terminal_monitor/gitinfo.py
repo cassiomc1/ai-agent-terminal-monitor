@@ -74,15 +74,21 @@ def ensure_private_dir(path: str | Path) -> Path:
 
     ``answer.txt`` is a command-injection channel and ``status.json`` /
     ``terminal-snapshot.txt`` are readable operational data, so state
-    directories must never be group/world accessible.  The owner check fails
-    closed against a pre-created attacker-owned directory in a shared /tmp.
+    directories must never be group/world accessible.  The symlink and owner
+    checks fail closed against a pre-created attacker-owned directory or
+    symlink in a shared /tmp.
     """
     target = Path(path)
+    if target.is_symlink():
+        raise PermissionError(f"State directory {target} is a symlink; refusing to use it")
     target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if target.is_symlink():
+        raise PermissionError(f"State directory {target} is a symlink; refusing to use it")
     with contextlib.suppress(OSError):
         os.chmod(target, 0o700)
     try:
-        if target.stat().st_uid != os.getuid():
+        st = target.lstat()
+        if st.st_uid != os.getuid():
             raise PermissionError(f"State directory {target} is owned by another user; refusing to use it")
     except FileNotFoundError:
         pass
@@ -227,7 +233,7 @@ def get_git_status(repo_dir: str = ".", ttl_seconds: float = GIT_STATUS_TTL_SECO
             summary=f"branch={branch} dirty={dirty} mod={modified} untracked={untracked} prs={open_prs}",
         )
     with _GIT_STATUS_LOCK:
-        _GIT_STATUS_CACHE[key] = (now, status)
+        _GIT_STATUS_CACHE[key] = (time.monotonic(), status)
     return status
 
 
@@ -240,18 +246,21 @@ def _get_open_pr_count(repo_dir: str, *, bypass_cache: bool = False) -> int:
     except OSError:
         key = repo_dir
     now = time.monotonic()
-    with _OPEN_PRS_LOCK:
-        if not bypass_cache:
+    if not bypass_cache:
+        with _OPEN_PRS_LOCK:
             cached = _OPEN_PRS_CACHE.get(key)
             if cached is not None and now - cached[0] < OPEN_PRS_TTL_SECONDS:
                 return cached[1]
-        gh_code, gh_out, _ = run_command(["gh", "pr", "list", "--state", "open", "--json", "number"], cwd=repo_dir)
-        open_prs = 0
-        if gh_code == 0:
-            with contextlib.suppress(Exception):
-                open_prs = len(json.loads(gh_out))
-        _OPEN_PRS_CACHE[key] = (now, open_prs)
-        return open_prs
+    gh_code, gh_out, _ = run_command(["gh", "pr", "list", "--state", "open", "--json", "number"], cwd=repo_dir)
+    open_prs = 0
+    if gh_code == 0:
+        with contextlib.suppress(Exception):
+            parsed = json.loads(gh_out)
+            if isinstance(parsed, list):
+                open_prs = len(parsed)
+    with _OPEN_PRS_LOCK:
+        _OPEN_PRS_CACHE[key] = (time.monotonic(), open_prs)
+    return open_prs
 
 
 def _parse_porcelain_path(line: str) -> str:

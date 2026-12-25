@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from . import __version__
+from ._version import __version__
 from .backends import get_backend, validate_web_port
 from .config import DEFAULT_STATE_DIR, MonitorConfig, discover_config_file, generate_starter_config, load_config_file
 from .github import (
@@ -370,12 +370,15 @@ def _run_attach(args: argparse.Namespace, config: Any) -> int:
         elif initial:
             text_out.write(initial.decode("utf-8", errors="replace"))
         for chunk in client.stream():
-            # stream() yields snapshot again first; skip duplicate initial bytes
-            # only when identical to avoid double-printing on fast attach.
-            if chunk == initial:
+            # stream() yields the current snapshot first; strip any already-
+            # printed prefix so output emitted between snapshot() and stream()
+            # is not duplicated.
+            if initial:
+                if chunk.startswith(initial):
+                    chunk = chunk[len(initial) :]
                 initial = b""
-                continue
-            initial = b""
+                if not chunk:
+                    continue
             if not chunk:
                 continue
             if binary_out is not None:
@@ -571,8 +574,17 @@ def main() -> int:
 
     # Handle profiles subcommand
     if args.command == "profiles":
+        discovered_custom: dict[str, Any] = {}
+        try:
+            cfg_path = getattr(args, "config", None) or discover_config_file(getattr(args, "project_dir", None) or ".")
+            if cfg_path:
+                loaded = load_config_file(cfg_path)
+                if isinstance(loaded.get("custom_profiles"), dict):
+                    discovered_custom = loaded["custom_profiles"]
+        except (OSError, ValueError, RuntimeError):
+            discovered_custom = {}
         print("Available Agent Profiles:")
-        for name, desc in list_profiles().items():
+        for name, desc in list_profiles(discovered_custom).items():
             print(f"  • {name:<12} - {desc}")
         return 0
 
@@ -581,6 +593,8 @@ def main() -> int:
         enable_debug_log(config.debug_log_path)
     if config.supervise:
         launch = [sys.executable, "-m", "terminal_monitor", *sys.argv[1:]]
+        if not any(token in {"supervise", "--supervise", "-S"} for token in launch[3:]):
+            launch.append("--supervise")
         if not _has_cli_flag(launch, "--state-dir"):
             launch.extend(["--state-dir", config.state_dir])
         if not _has_cli_flag(launch, "--project-dir", "-d"):

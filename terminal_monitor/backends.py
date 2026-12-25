@@ -524,7 +524,7 @@ class TmuxBackend(BaseTerminalBackend):
             "backspace": "BSpace",
         }
         tmux_key = tmux_key_map.get(key.lower().strip(), key)
-        code, out, err = run_command(["tmux", "send-keys", "-t", target, tmux_key])
+        code, out, err = run_command(["tmux", "send-keys", "-t", target, "--", tmux_key])
         return code == 0, "SENT" if code == 0 else err or out
 
 

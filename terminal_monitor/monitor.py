@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import signal
+import tempfile
 import time
 import webbrowser
 from collections.abc import Callable, Mapping, Sequence
@@ -415,6 +416,7 @@ class TerminalMonitor:
         self.session_tracker = SessionTracker(
             interaction_history=self.task_state.interaction_marker,
             generation=self.task_state.session_generation,
+            interaction_history_len=self.task_state.interaction_history_len,
         )
         self.policy = PolicyEnvelope(self.task_state.objective, self.task_state.prohibitions)
         self.pr_machine = PullRequestStateMachine()
@@ -502,26 +504,78 @@ class TerminalMonitor:
     def _claim_monitor_lock(self) -> bool:
         """Claim one supervisor per state directory, replacing only a stale lock.
 
-        The happy path is race-free: ``O_CREAT | O_EXCL`` creates the lock
-        atomically, so two monitors starting simultaneously cannot both pass
-        a read-then-write stale check (TOCTOU).  Only when the lock already
-        exists do we fall back to stale-PID recovery via ``os.replace``.
+        Writes the complete JSON payload to a private temporary file first and
+        atomically links it into ``monitor.pid`` via ``os.link``. Because the
+        link target already holds valid JSON when it becomes visible, peers can
+        never observe an empty/half-written lock file. On stale-lock recovery,
+        the stale file is unlinked and atomic link is retried once so two
+        simultaneous claimers cannot both win.
         """
-        payload = json.dumps({"pid": os.getpid(), "instance_id": self.monitor_instance_id, "started_at": self.monitor_started_at}).encode("utf-8")
+        lock_data = {
+            "pid": os.getpid(),
+            "instance_id": self.monitor_instance_id,
+            "started_at": self.monitor_started_at,
+        }
+        payload = json.dumps(lock_data, indent=2, sort_keys=True).encode("utf-8")
+        lock_path = Path(self.monitor_lock_path)
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_name: str | None = None
         try:
-            descriptor = os.open(self.monitor_lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            # Stale-lock recovery: only reached when the lock already exists.
+            fd, tmp_name = tempfile.mkstemp(prefix=".monitor.pid.", suffix=".tmp", dir=str(lock_path.parent))
             try:
-                existing = json.loads(Path(self.monitor_lock_path).read_text(encoding="utf-8"))
-                existing_pid = existing.get("pid") if isinstance(existing, dict) else None
-                if existing_pid and int(existing_pid) != os.getpid() and pid_is_alive(existing_pid):
+                handle = os.fdopen(fd, "wb")
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+                raise
+            with handle:
+                handle.write(payload)
+            with contextlib.suppress(OSError):
+                os.chmod(tmp_name, 0o600)
+
+            for attempt in range(2):
+                try:
+                    os.link(tmp_name, self.monitor_lock_path)
+                    self._write_monitor_metadata("running")
+                    self._lock_claimed = True
+                    self._lifecycle = "running"
+                    return True
+                except FileExistsError:
+                    try:
+                        existing = json.loads(lock_path.read_text(encoding="utf-8"))
+                        existing_pid = existing.get("pid") if isinstance(existing, dict) else None
+                        if existing_pid and int(existing_pid) != os.getpid() and pid_is_alive(existing_pid):
+                            return False
+                        if existing_pid and int(existing_pid) == os.getpid():
+                            _atomic_json_write(self.monitor_lock_path, lock_data)
+                            self._write_monitor_metadata("running")
+                            self._lock_claimed = True
+                            self._lifecycle = "running"
+                            return True
+                    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                        pass
+                    if attempt == 0:
+                        with contextlib.suppress(OSError):
+                            lock_path.unlink()
+                        continue
                     return False
-            except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                pass
-            # Atomic replace so a concurrent claimer can never observe a
-            # half-written lock file.
-            _atomic_json_write(self.monitor_lock_path, {"pid": os.getpid(), "instance_id": self.monitor_instance_id, "started_at": self.monitor_started_at})
+                except OSError:
+                    # Fallback for filesystems that disallow hard links.
+                    break
+            # Filesystem fallback using O_CREAT | O_EXCL.
+            try:
+                descriptor = os.open(self.monitor_lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                with os.fdopen(descriptor, "wb") as handle:
+                    handle.write(payload)
+            except FileExistsError:
+                try:
+                    existing = json.loads(lock_path.read_text(encoding="utf-8"))
+                    existing_pid = existing.get("pid") if isinstance(existing, dict) else None
+                    if existing_pid and int(existing_pid) != os.getpid() and pid_is_alive(existing_pid):
+                        return False
+                except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                    pass
+                _atomic_json_write(self.monitor_lock_path, lock_data)
             self._write_monitor_metadata("running")
             self._lock_claimed = True
             self._lifecycle = "running"
@@ -529,15 +583,10 @@ class TerminalMonitor:
         except OSError as exc:
             self.log(f"LOCK_FAILED error={redact_sensitive(str(exc))}")
             return False
-        try:
-            with os.fdopen(descriptor, "wb") as handle:
-                handle.write(payload)
-        except OSError:
-            pass
-        self._write_monitor_metadata("running")
-        self._lock_claimed = True
-        self._lifecycle = "running"
-        return True
+        finally:
+            if tmp_name is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp_name)
 
     def _release_monitor_lock(self, lifecycle: str = "stopped") -> None:
         try:
@@ -623,7 +672,11 @@ class TerminalMonitor:
             )
             self.session_tracker.interaction_history = normalize_snapshot(history)
             self.session_tracker.interaction_history_len = len(history)
-            self.task_state = replace(self.task_state, interaction_marker=self.session_tracker.interaction_history)
+            self.task_state = replace(
+                self.task_state,
+                interaction_marker=self.session_tracker.interaction_history,
+                interaction_history_len=self.session_tracker.interaction_history_len,
+            )
             self.task_state.save(self.task_state_path)
         elif (
             latest and latest.get("status") == "queued"
@@ -1056,6 +1109,8 @@ class TerminalMonitor:
                     self._write_attention(ctx.safe_snapshot + "\n")
                     self.log(f"PAUSE kind=policy_conflict reason={exc}")
                     return 3, f"ATTENTION_REQUIRED kind=policy_conflict file={self.attention_path}"
+            if self.sends >= self.config.max_sends:
+                return 0, "MAX_SENDS_REACHED"
             _ok, _attempt_id, detail = self._dispatch("branch_safety", nudge_msg, ctx.state)
             if detail == "dry_run":
                 return 0, "DRY_RUN kind=branch_safety"
@@ -1190,6 +1245,7 @@ class TerminalMonitor:
                     self.task_state,
                     session_generation=self.session_tracker.generation,
                     interaction_marker=self.session_tracker.interaction_history,
+                    interaction_history_len=self.session_tracker.interaction_history_len,
                 )
                 self.task_state.save(self.task_state_path)
             if self.on_send:
@@ -1236,12 +1292,16 @@ class TerminalMonitor:
             if not report.ok:
                 if time.monotonic() - self.last_send < self.config.cooldown_seconds:
                     return None, "WAITING_FINAL_VERIFICATION"
+                if self.sends >= self.config.max_sends:
+                    return 0, "MAX_SENDS_REACHED"
                 instruction = "Resolve the remaining final-verification checks: " + ", ".join(report.failures)
                 payload = self.policy.compose(instruction, "POST_MERGE_VERIFY")
                 ok, _attempt_id, detail = self._dispatch("final_verification", payload, ctx.state)
                 if detail == "dry_run":
                     return 0, "DRY_RUN kind=final_verification"
                 self.last_action = f"send:final_verification:{'accepted' if ok else 'failed'}"
+                if ok and self.sends >= self.config.max_sends:
+                    return 0, "MAX_SENDS_REACHED"
                 return (None, "SENT kind=final_verification") if ok else (1, "SEND_FAILED kind=final_verification")
             write_final_report(self.report_path, self.task_state, evidence, report)
         self.log("SUCCESS: Completion indicators detected. Work complete.")
@@ -1292,6 +1352,8 @@ class TerminalMonitor:
                 self._write_attention(ctx.safe_snapshot + "\n")
                 self.log(f"PAUSE kind=policy_conflict reason={policy_reason}")
                 return 3, f"ATTENTION_REQUIRED kind=policy_conflict file={self.attention_path}"
+        if self.sends >= self.config.max_sends:
+            return 0, "MAX_SENDS_REACHED"
         self.log("MODE: Plan completed. Auto-switching mode via switch key.")
         self.last_action = "mode_switch:queued"
         ok, attempt_id, detail = self._dispatch("mode_switch", self.profile.mode_switch_key, ctx.state, use_key=True)
@@ -1301,6 +1363,19 @@ class TerminalMonitor:
         self.last_action = "mode_switch:accepted" if ok else "mode_switch:failed"
         if not ok:
             return 1, "SEND_FAILED kind=mode_switch"
+        if composed_continue and self.sends >= self.config.max_sends:
+            self.export_status_json(ctx.pids, ctx.state, {"last_attempt_id": attempt_id})
+            self.session_tracker.mark_interaction(ctx.history)
+            self.task_state = replace(
+                self.task_state,
+                session_generation=self.session_tracker.generation,
+                interaction_marker=self.session_tracker.interaction_history,
+                interaction_history_len=self.session_tracker.interaction_history_len,
+            )
+            self.task_state.save(self.task_state_path)
+            if self.on_send:
+                self.on_send("mode_switch", self.profile.mode_switch_key, ok)
+            return 0, "MAX_SENDS_REACHED"
         if composed_continue:
             time.sleep(MODE_SWITCH_SLEEP_SECONDS)
             ok_continue, attempt_continue, detail_continue = self._dispatch("mode_switch_continue", composed_continue, ctx.state)
@@ -1315,6 +1390,7 @@ class TerminalMonitor:
                     self.task_state,
                     session_generation=self.session_tracker.generation,
                     interaction_marker=self.session_tracker.interaction_history,
+                    interaction_history_len=self.session_tracker.interaction_history_len,
                 )
                 self.task_state.save(self.task_state_path)
                 if self.on_send:
@@ -1330,6 +1406,7 @@ class TerminalMonitor:
                 self.task_state,
                 session_generation=self.session_tracker.generation,
                 interaction_marker=self.session_tracker.interaction_history,
+                interaction_history_len=self.session_tracker.interaction_history_len,
             )
             self.task_state.save(self.task_state_path)
             if self.on_send:
@@ -1388,6 +1465,9 @@ class TerminalMonitor:
             self.log(f"PAUSE kind=policy_conflict reason={policy_reason}")
             return 3, f"ATTENTION_REQUIRED kind=policy_conflict file={self.attention_path}"
 
+        if self.sends >= self.config.max_sends:
+            return 0, "MAX_SENDS_REACHED"
+
         ok, attempt_id, detail = self._dispatch(reason, payload, ctx.state)
         if detail == "dry_run":
             return 0, f"DRY_RUN kind={reason} payload={payload or '<enter>'}"
@@ -1399,6 +1479,7 @@ class TerminalMonitor:
                 self.task_state,
                 session_generation=self.session_tracker.generation,
                 interaction_marker=self.session_tracker.interaction_history,
+                interaction_history_len=self.session_tracker.interaction_history_len,
             )
             self.task_state.save(self.task_state_path)
 

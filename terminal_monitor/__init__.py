@@ -15,8 +15,6 @@ import subprocess  # noqa: F401
 import sys  # noqa: F401
 import time  # noqa: F401
 
-__version__ = "1.1.0"
-
 from . import backends as backends
 from . import classify as classify
 from . import cli as cli
@@ -37,6 +35,7 @@ from . import state as state
 from . import status as status
 from . import types as types
 from . import web as web
+from ._version import __version__
 from .backends import (  # noqa: F401
     COMMAND_TIMEOUT_SECONDS,
     OSASCRIPT_TIMEOUT_SECONDS,
