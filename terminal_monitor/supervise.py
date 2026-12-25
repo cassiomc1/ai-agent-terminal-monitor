@@ -8,23 +8,27 @@ depends on a checkout-local file path.
 
 from __future__ import annotations
 
+import argparse
 import os
 import sys
 from dataclasses import replace
 
-from .cli import _has_cli_flag, _require_supported_python, build_parser, config_from_args
+from .cli import _has_cli_flag, _require_supported_python, _run_share, build_parser, config_from_args
 from .config import DEFAULT_STATE_DIR, validate_managed_config
 from .monitor import TerminalMonitor
 from .state import enable_debug_log
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_args = list(argv if argv is not None else sys.argv[1:])
+    if any(flag in raw_args for flag in ("-h", "--help", "--version")):
+        build_parser().parse_args(raw_args)
     if not _require_supported_python():
         return 2
-    args = list(argv if argv is not None else sys.argv[1:])
+    args = list(raw_args)
     if not args or args[0] != "supervise":
         args = ["supervise", *args]
-    if "--prohibition" not in args:
+    if not _has_cli_flag(args, "--prohibition"):
         args.extend(["--prohibition", "Do not publish to npm."])
 
     parsed = build_parser().parse_args(args)
@@ -44,13 +48,28 @@ def main(argv: list[str] | None = None) -> int:
             print(str(exc), file=sys.stderr)
             return 2
 
+    remote_provider = str(getattr(config, "remote_provider", "") or "").lower().strip()
+    if remote_provider and remote_provider not in ("shell-online", "shell.online", "shell_online"):
+        print(f"E_REMOTE_PROVIDER_UNAVAILABLE: unknown provider {remote_provider!r}", file=sys.stderr)
+        return 2
+
     launch = [sys.executable, "-m", "terminal_monitor", *args]
     if not _has_cli_flag(launch, "--state-dir"):
         launch.extend(["--state-dir", config.state_dir])
     if not _has_cli_flag(launch, "--project-dir", "-d"):
         launch.extend(["--project-dir", config.project_dir])
     config = replace(config, launch_command=tuple(launch))
-    return TerminalMonitor(config).run()
+    monitor = TerminalMonitor(config)
+
+    if remote_provider in ("shell-online", "shell.online", "shell_online") and not config.dry_run:
+        share_args = argparse.Namespace(
+            state_dir=monitor.state_dir,
+            project_dir=config.project_dir,
+            provider=remote_provider,
+        )
+        _run_share(share_args, config)
+
+    return monitor.run()
 
 
 if __name__ == "__main__":

@@ -210,7 +210,8 @@ const TOKEN='__MONITOR_TOKEN__';
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let currentFilter='all',allTaskList=[],stages=['TASK_RECEIVED','EXECUTING','VERIFYING','PR_CREATED','CI_CHECKS','MERGED'];
 function tone(s){s=s.toUpperCase();if(/SUCCESS|COMPLETED|GREEN|MERGED/.test(s))return'ok';if(/ATTENTION|PAUSE|WARN|QUEUED/.test(s))return'warn';if(/FAILED|ERROR|BLOCKED|REFUSED/.test(s))return'bad';if(/SEND|MODE|START|INTERRUPT|RECOVER/.test(s))return'action';return'info'}
-function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('visible');setTimeout(()=>t.classList.remove('visible'),2200)}
+let toastTimer=null;
+function showToast(msg){const t=document.getElementById('toast');t.textContent=msg;t.classList.add('visible');if(toastTimer)clearTimeout(toastTimer);toastTimer=setTimeout(()=>{t.classList.remove('visible');toastTimer=null},2200)}
 function apiHeaders(extra){const h=Object.assign({'X-Monitor-Token':TOKEN},extra||{});return h}
 async function sendAction(action,payload){try{const res=await fetch('/api/send',{method:'POST',headers:apiHeaders({'Content-Type':'application/json'}),body:JSON.stringify({action,payload,key:action==='key'?payload:''})});const d=await res.json();showToast(d.ok?'Action Dispatched ✓':'Error: '+(d.error||'Failed'))}catch(e){showToast('Network error')}}
 function submitCommand(){const el=document.getElementById('cmd-input');if(el&&el.value.trim()){sendAction('answer',el.value.trim());el.value=''}}
@@ -302,6 +303,8 @@ function applySnapshot(s,e,terminalData){
     document.getElementById('tp-failed').textContent=String(tp.failed||0);
     document.getElementById('tp-total').textContent=String(tp.total||0);
     document.getElementById('tp-bar').style.width=(tp.percent||0)+'%';
+  }else if(testEl){
+    testEl.hidden=true;
   }
 
   document.getElementById('task-total').textContent=String(t.total||0);
@@ -346,7 +349,12 @@ async function refreshInstances(){
     const d=await res.json();
     const picker=document.getElementById('instance-picker');
     if(picker&&d.instances&&d.instances.length){
-      picker.innerHTML=d.instances.map(inst=>'<option value="'+esc(inst.web_url||'')+'">'+esc(inst.process||inst.id)+' ['+esc(inst.state)+']</option>').join('');
+      const curOrigin=window.location.origin+'/';
+      picker.innerHTML=d.instances.map(inst=>{
+        const url=inst.web_url||'';
+        const sel=(url===window.location.href||url===curOrigin)?' selected':'';
+        return '<option value="'+esc(url)+'"'+sel+'>'+esc(inst.process||inst.id)+' ['+esc(inst.state)+']</option>';
+      }).join('');
     }
   }catch(e){}
 }
@@ -362,7 +370,7 @@ function setupStream(){
     ev.onerror=()=>{connection.textContent='POLLING ●';connection.classList.remove('reconnecting');startPolling()};
   }else{startPolling()}
 }
-setupStream();pollFallback();refreshInstances();
+setupStream();pollFallback();refreshInstances();setInterval(refreshInstances,15000);
 </script></body></html>"""
 
 
@@ -649,16 +657,19 @@ class MonitorWebServer:
                     self.send_header("Cache-Control", "no-cache")
                     self.send_header("Connection", "keep-alive")
                     self.send_header("X-Accel-Buffering", "no")
+                    self.send_header("X-Content-Type-Options", "nosniff")
                     self.end_headers()
                     last_hash = ""
                     log_signature: tuple[int, int] | None = None
                     events_lines: list[str] = []
                     snap_signature: tuple[int, int] | None = None
                     term_snap = ""
+                    client_disconnected = False
                     try:
                         iterations = 0
                         while not owner._shutdown_event.is_set() and iterations < SSE_MAX_ITERATIONS:
                             iterations += 1
+                            frame: bytes | None = None
                             try:
                                 status_raw = Path(owner.status_path).read_text(encoding="utf-8") if owner.status_path and os.path.exists(owner.status_path) else "{}"
                                 # Only re-read the log or snapshot when it actually changed.
@@ -685,28 +696,30 @@ class MonitorWebServer:
                                     except json.JSONDecodeError:
                                         status_obj = {}
                                     combined = {
-                                        "status": _public_status(status_obj),
+                                        "status": _public_status(status_obj if isinstance(status_obj, dict) else {}),
                                         "events": {"lines": events_lines},
                                         "terminal": {"snapshot": term_snap},
                                     }
-                                    self.wfile.write(f"data: {json.dumps(combined)}\n\n".encode())
-                                    self.wfile.flush()
+                                    frame = f"data: {json.dumps(combined)}\n\n".encode()
                                 else:
-                                    self.wfile.write(b": ping\n\n")
-                                    self.wfile.flush()
+                                    frame = b": ping\n\n"
                             except (OSError, UnicodeError, json.JSONDecodeError):
-                                pass
+                                frame = None
+                            if frame is not None:
+                                self.wfile.write(frame)
+                                self.wfile.flush()
                             if owner._shutdown_event.wait(SSE_PING_INTERVAL_SECONDS):
                                 break
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        client_disconnected = True
                     finally:
-                        # Tell the client to reconnect instead of dying silently.
-                        try:
-                            self.wfile.write(b"event: reset\ndata: reconnect\n\n")
-                            self.wfile.flush()
-                        except (BrokenPipeError, ConnectionResetError, OSError):
-                            pass
+                        # Tell active clients to reconnect instead of dying silently.
+                        if not client_disconnected:
+                            try:
+                                self.wfile.write(b"event: reset\ndata: reconnect\n\n")
+                                self.wfile.flush()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                pass
                     return
                 else:
                     self._reply(404, "application/json", b'{"error":"not found"}')
@@ -729,7 +742,11 @@ class MonitorWebServer:
                         if length > WEB_POST_BODY_LIMIT_BYTES:
                             self._reply(413, "application/json", b'{"ok":false,"error":"payload too large"}')
                             return
-                        body = self.rfile.read(length).decode("utf-8")
+                        try:
+                            body = self.rfile.read(length).decode("utf-8")
+                        except UnicodeDecodeError:
+                            self._reply(400, "application/json", b'{"ok":false,"error":"invalid UTF-8 body"}')
+                            return
                         try:
                             data = json.loads(body) if body else {}
                         except json.JSONDecodeError as exc:
@@ -738,17 +755,24 @@ class MonitorWebServer:
                         if not isinstance(data, dict):
                             self._reply(400, "application/json", b'{"ok":false,"error":"body must be a JSON object"}')
                             return
-                        action = str(data.get("action", "answer")).strip()
+                        action = str(data.get("action", "answer")).strip().lower()
                         payload = str(data.get("payload", "")).strip()
                         key = str(data.get("key", "")).strip()
                         target_path = owner.answer_path or str(Path(DEFAULT_STATE_DIR, "answer.txt"))
                         ensure_private_dir(Path(target_path).parent)
-                        if action == "key" and key:
-                            if not _is_supported_web_key(key):
-                                self._reply(400, "application/json", json.dumps({"ok": False, "error": f"unsupported key: {key!r}"}).encode())
+                        if action == "key":
+                            chosen_key = key or payload
+                            if not chosen_key:
+                                self._reply(400, "application/json", b'{"ok":false,"error":"missing key"}')
                                 return
-                            _atomic_text_write(target_path, f"KEY:{key.strip()}\n")
+                            if not _is_supported_web_key(chosen_key):
+                                self._reply(400, "application/json", json.dumps({"ok": False, "error": f"unsupported key: {chosen_key!r}"}).encode())
+                                return
+                            _atomic_text_write(target_path, f"KEY:{chosen_key.strip()}\n")
                             self._reply(200, "application/json", b'{"ok":true,"dispatched":"key"}')
+                            return
+                        if action != "answer":
+                            self._reply(400, "application/json", json.dumps({"ok": False, "error": f"unsupported action: {action!r}"}).encode())
                             return
                         if payload:
                             _atomic_text_write(target_path, payload + "\n")
@@ -780,10 +804,21 @@ class MonitorWebServer:
             def log_message(self, _format: str, *_args: Any) -> None:
                 return
 
+        class _QuietThreadingHTTPServer(ThreadingHTTPServer):
+            daemon_threads = True
+
+            def handle_error(self, request: Any, client_address: Any) -> None:
+                import sys as _sys
+
+                exc_type = _sys.exc_info()[0]
+                if exc_type is not None and issubclass(exc_type, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                    return
+                super().handle_error(request, client_address)
+
         try:
-            self.httpd = ThreadingHTTPServer(("127.0.0.1", self.port), Handler)
+            self.httpd = _QuietThreadingHTTPServer(("127.0.0.1", self.port), Handler)
         except OSError:
-            self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            self.httpd = _QuietThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = int(self.httpd.server_address[1])
         self.thread = threading.Thread(target=self.httpd.serve_forever, name="terminal-monitor-web", daemon=True)
         self.thread.start()
@@ -791,10 +826,14 @@ class MonitorWebServer:
 
     def stop(self) -> None:
         self._shutdown_event.set()
-        if self.httpd:
-            self.httpd.shutdown()
-            self.httpd.server_close()
-        if self.thread and self.thread.is_alive():
-            self.thread.join(timeout=2.0)
+        httpd = self.httpd
+        self.httpd = None
+        if httpd is not None:
+            httpd.shutdown()
+            httpd.server_close()
+        thread = self.thread
+        self.thread = None
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
 
 

@@ -88,12 +88,19 @@ class PolicyEnvelope:
             return False, "high-risk action requires human attention"
         return True, "safe"
 
-    def compose(self, dynamic: str, stage: str = "") -> str:
+    def compose(self, dynamic: str, stage: str = "", *, npm_publish_allowed: bool = False) -> str:
         low = dynamic.lower()
-        npm_blocked = any("npm" in item.lower() and ("not" in item.lower() or "não" in item.lower()) for item in self.prohibitions)
-        if npm_blocked and re.search(r"\b(publish|publique|publicar)\b.{0,30}\bnpm\b|\bnpm\s+publish\b", low):
+        npm_blocked = any(
+            "npm" in item.lower()
+            and bool(re.search(r"\b(?:not|never|no|não|nao|prohibit(?:ed)?|proibido|don't|sem)\b", item, re.IGNORECASE))
+            for item in self.prohibitions
+        )
+        if npm_blocked and (
+            _contains_positive_npm_publication(dynamic)
+            or re.search(r"\b(publish|publique|publicar)\b.{0,30}\bnpm\b|\bnpm\s+publish\b", low)
+        ):
             raise ValueError("dynamic instruction conflicts with permanent npm prohibition")
-        if classify_action_risk(dynamic) == "blocked":
+        if classify_action_risk(dynamic, npm_publish_allowed=npm_publish_allowed and not npm_blocked) == "blocked":
             raise ValueError("dynamic instruction conflicts with permanent safety policy")
         parts = []
         if self.objective:
@@ -117,8 +124,9 @@ HIGH_RISK_ACTION_MARKERS = (
     "publish release",
 )
 NPM_PUBLICATION_PATTERNS = (
-    re.compile(r"\b(?:npm|pnpm|yarn)(?:\s+-[^\s;&|]+(?:\s+[^-\s;&|][^\s;&|]*)?)*\s+(?:publish|unpublish|version)\b", re.IGNORECASE),
+    re.compile(r"\b(?:npm|pnpm|yarn|bun)(?:\s+-[^\s;&|]+(?:\s+[^-\s;&|][^\s;&|]*)?)*\s+(?:publish|unpublish|version)\b", re.IGNORECASE),
     re.compile(r"\b(?:publish|unpublish|version)\s+(?:the\s+)?(?:package\s+)?to\s+npm\b", re.IGNORECASE),
+    re.compile(r"\b(?:publicar|publique)\s+(?:o\s+)?(?:pacote\s+)?(?:no|na|em|para)\s+npm\b", re.IGNORECASE),
 )
 NPM_NEGATION_PATTERN = re.compile(
     r"\b(?:do\s+not|don't|never|not|no|não|nao|prohibit(?:ed)?|proibido|sem)(?:\s+\w+){0,2}\s*$",

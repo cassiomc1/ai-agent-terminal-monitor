@@ -11,6 +11,7 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from .types import AttemptRecord
 
@@ -77,6 +78,7 @@ class TaskState:
     session_generation: int = 0
     session_id: str = ""
     interaction_marker: str = ""
+    interaction_history_len: int = 0
     expected_branch: str = ""
     attempts: tuple[dict[str, Any], ...] = ()
     ci_events: tuple[dict[str, Any], ...] = ()
@@ -99,6 +101,7 @@ class TaskState:
             "sessionGeneration": self.session_generation,
             "sessionId": self.session_id,
             "interactionMarker": self.interaction_marker,
+            "interactionHistoryLen": self.interaction_history_len,
             "expectedBranch": self.expected_branch,
             "attempts": list(self.attempts),
             "ciEvents": list(self.ci_events),
@@ -131,6 +134,7 @@ class TaskState:
                 session_generation=int(data.get("sessionGeneration", 0)),
                 session_id=str(data.get("sessionId", "")),
                 interaction_marker=str(data.get("interactionMarker", "")),
+                interaction_history_len=max(0, int(data.get("interactionHistoryLen", 0) or 0)),
                 expected_branch=str(data.get("expectedBranch", "")),
                 attempts=tuple(dict(item) for item in data.get("attempts", []) if isinstance(item, dict)),
                 ci_events=tuple(dict(item) for item in data.get("ciEvents", []) if isinstance(item, dict)),
@@ -340,19 +344,40 @@ def append_log(path: str, message: str, *, max_bytes: int = 2_000_000) -> None:
     except OSError:
         pass
     try:
-        descriptor = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            descriptor = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        except FileNotFoundError:
+            _PREPARED_LOG_DIRS.discard(parent_key)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(target.parent, 0o700)
+            _PREPARED_LOG_DIRS.add(parent_key)
+            descriptor = os.open(target, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         with os.fdopen(descriptor, "a", encoding="utf-8") as handle:
             handle.write(f"{now_iso()} {message}\n")
     except OSError:
         pass
 def consume_manual_answer(path: str) -> str | None:
-    """Read and delete a manual answer file if present."""
+    """Atomically claim, read, and delete a manual answer file if present.
+
+    Renaming the answer file to a unique sibling path before reading prevents a
+    TOCTOU race where a concurrent ``_atomic_text_write`` replaces ``answer.txt``
+    between ``read()`` and ``os.remove()`` and would otherwise be lost.
+    """
+    source = Path(path)
+    claim = source.with_name(f".{source.name}.claim.{os.getpid()}.{uuid4().hex}.tmp")
     try:
-        with open(path, encoding="utf-8") as handle:
-            value = handle.read().strip()
-        os.remove(path)
+        os.replace(source, claim)
     except FileNotFoundError:
         return None
     except OSError:
         return None
+    try:
+        with open(claim, encoding="utf-8") as handle:
+            value = handle.read().strip()
+    except OSError:
+        return None
+    finally:
+        with contextlib.suppress(OSError):
+            claim.unlink()
     return value or None

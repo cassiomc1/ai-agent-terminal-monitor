@@ -533,10 +533,14 @@ class SessionHost:
 
     # -- PTY reading ---------------------------------------------------
     def _pty_reader_loop(self) -> None:
-        assert self._master_fd is not None
+        fd = self._master_fd
+        if fd is None:
+            self._pty_eof.set()
+            self._maybe_finalize()
+            return
         sel = selectors.DefaultSelector()
         try:
-            sel.register(self._master_fd, selectors.EVENT_READ)
+            sel.register(fd, selectors.EVENT_READ)
         except (OSError, ValueError):
             self._pty_eof.set()
             self._maybe_finalize()
@@ -552,10 +556,10 @@ class SessionHost:
                     break
                 continue
             try:
-                chunk = os.read(self._master_fd, SNAPSHOT_CHUNK_BYTES)
+                chunk = os.read(fd, SNAPSHOT_CHUNK_BYTES)
             except BlockingIOError:
                 continue
-            except OSError:
+            except (OSError, TypeError, ValueError):
                 break
             if not chunk:
                 break
@@ -936,8 +940,9 @@ class SessionHost:
             if not 1 <= cols <= 1000 or not 1 <= rows <= 1000:
                 self._send_error(conn, "E_SESSION_PROTOCOL_INVALID: Managed session control message is invalid.")
                 return
-            if self._master_fd is not None:
-                _apply_winsize(self._master_fd, cols, rows)
+            with self._pty_write_lock:
+                if self._master_fd is not None:
+                    _apply_winsize(self._master_fd, cols, rows)
             with _suppress():
                 send_message(conn, {"ok": True})
         finally:
@@ -1029,19 +1034,6 @@ class SessionHost:
             self._pty_eof.wait(timeout=REAPER_HANDOFF_SECONDS)
             self._shutdown.set()
             self._maybe_finalize()
-
-
-class _SuppressSend:
-    def __enter__(self) -> None:
-        return None
-
-    def __exit__(self, *exc: Any) -> bool:
-        # Swallow send errors inside stream setup; the stream loop will end.
-        return exc[0] is not None and issubclass(exc[0], (OSError, SessionProtocolError, ValueError))
-
-
-def _suppress_send() -> _SuppressSend:
-    return _SuppressSend()
 
 
 def _is_socket_path(path: Path) -> bool:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import json
 import pathlib
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -1928,11 +1929,16 @@ class SupervisorV2Tests(unittest.TestCase):
 
     def test_version_is_single_sourced_from_package(self):
         # pyproject.toml must read the version dynamically from the package
-        # instead of duplicating it (regression guard against drift).
+        # (via _version so the legacy root terminal_monitor.py shim cannot
+        # shadow package version discovery in setuptools) instead of
+        # duplicating it (regression guard against drift).
         pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         self.assertIn('dynamic = ["version"]', pyproject_text)
-        self.assertIn('attr = "terminal_monitor.__version__"', pyproject_text)
+        self.assertIn('attr = "terminal_monitor._version.__version__"', pyproject_text)
         self.assertNotIn("\nversion = \"1.", pyproject_text)
+        from terminal_monitor import _version
+
+        self.assertEqual(terminal_monitor.__version__, _version.__version__)
 
 
 class BackendCapabilityTests(unittest.TestCase):
@@ -2816,6 +2822,411 @@ class HardeningReviewRegressionTests(unittest.TestCase):
                     rc = cli_module.main()
             self.assertEqual(rc, 2)
             self.assertIn("E_REMOTE_PROVIDER_UNAVAILABLE", err.getvalue())
+
+
+class ReviewImprovementsTests(unittest.TestCase):
+    def test_extract_todo_progress_does_not_collapse_numbered_tasks(self):
+        history = (
+            "[x] Task 1\n"
+            "[ ] Task 10\n"
+            "[ ] Task 11\n"
+            "[•] Task 2\n"
+            "[ ] Task 20\n"
+        )
+        progress = terminal_monitor.extract_todo_progress(history)
+        self.assertEqual(progress["total"], 5)
+        self.assertEqual(progress["completed"], 1)
+        self.assertEqual(progress["in_progress"], 1)
+        self.assertEqual(progress["pending"], 3)
+
+    def test_npm_policy_blocks_bun_portuguese_and_never_prohibitions(self):
+        self.assertEqual(terminal_monitor.classify_action_risk("bun publish --access public"), "blocked")
+        self.assertEqual(terminal_monitor.classify_action_risk("publicar o pacote no npm agora"), "blocked")
+        self.assertEqual(terminal_monitor.classify_action_risk("Não publicar no npm."), "safe")
+
+        policy = terminal_monitor.PolicyEnvelope(
+            objective="Ship release prep",
+            prohibitions=("Never publish to npm.",),
+        )
+        with self.assertRaises(ValueError):
+            policy.compose("Please publicar no npm")
+
+    def test_task_state_persists_interaction_history_len_across_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_path = pathlib.Path(directory, "task-state.json")
+            tracker = terminal_monitor.SessionTracker()
+            initial_history = "\n".join(f"line {i}" for i in range(40))
+            tracker.mark_interaction(initial_history)
+            state = terminal_monitor.TaskState(
+                interaction_marker=tracker.interaction_history,
+                interaction_history_len=tracker.interaction_history_len,
+                session_generation=tracker.generation,
+            )
+            state.save(state_path)
+
+            reloaded = terminal_monitor.TaskState.load(state_path)
+            self.assertEqual(reloaded.interaction_history_len, len(initial_history))
+
+            restored_tracker = terminal_monitor.SessionTracker(
+                interaction_history=reloaded.interaction_marker,
+                generation=reloaded.session_generation,
+                interaction_history_len=reloaded.interaction_history_len,
+            )
+            appended = initial_history + "\n" + "\n".join(f"new output {i}" for i in range(40)) + "\nall tasks completed"
+            self.assertTrue(restored_tracker.matches_current_completion(appended, ["all tasks completed"]))
+            # Truncated history still fails closed.
+            self.assertFalse(restored_tracker.matches_current_completion("all tasks completed", ["all tasks completed"]))
+
+    def test_consume_manual_answer_is_atomic_and_append_log_self_heals(self):
+        with tempfile.TemporaryDirectory() as directory:
+            answer = pathlib.Path(directory, "answer.txt")
+            answer.write_text("continue now\n", encoding="utf-8")
+            self.assertEqual(terminal_monitor.consume_manual_answer(str(answer)), "continue now")
+            self.assertFalse(answer.exists())
+            self.assertEqual(list(pathlib.Path(directory).glob(".answer.txt.claim.*")), [])
+
+            sub = pathlib.Path(directory, "logs")
+            log_file = sub / "monitor.log"
+            terminal_monitor.append_log(str(log_file), "first")
+            self.assertTrue(log_file.exists())
+            shutil.rmtree(sub)
+            terminal_monitor.append_log(str(log_file), "after recreate")
+            self.assertIn("after recreate", log_file.read_text(encoding="utf-8"))
+
+    def test_ensure_private_dir_rejects_symlink_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            real_dir = pathlib.Path(directory, "real")
+            real_dir.mkdir()
+            link_dir = pathlib.Path(directory, "link")
+            link_dir.symlink_to(real_dir)
+            with self.assertRaises(PermissionError):
+                terminal_monitor.gitinfo.ensure_private_dir(link_dir)
+
+    def test_open_pr_count_does_not_hold_lock_during_subprocess(self):
+        with tempfile.TemporaryDirectory() as directory:
+            lock_was_held = None
+
+            def fake_run(_cmd, cwd=None):
+                nonlocal lock_was_held
+                acquired = terminal_monitor.gitinfo._OPEN_PRS_LOCK.acquire(blocking=False)
+                lock_was_held = not acquired
+                if acquired:
+                    terminal_monitor.gitinfo._OPEN_PRS_LOCK.release()
+                return (0, '[{"number": 1}]', "")
+
+            with mock.patch.object(terminal_monitor.gitinfo.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+                terminal_monitor.gitinfo, "run_command", side_effect=fake_run
+            ):
+                count = terminal_monitor.gitinfo._get_open_pr_count(directory, bypass_cache=True)
+            self.assertEqual(count, 1)
+            self.assertFalse(lock_was_held)
+
+    def test_max_sends_enforced_before_dispatch_and_mode_switch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backend = MockBackend({"ok": True, "hist": "Plan · claude\nPlan ready\n", "busy": False})
+            cfg_zero = terminal_monitor.MonitorConfig(
+                process="opencode",
+                profile="opencode",
+                continue_text="go",
+                idle_seconds=0.0,
+                cooldown_seconds=0.0,
+                max_sends=0,
+                state_dir=directory,
+                project_dir=directory,
+                smart_nudges=False,
+                auto_switch_modes=False,
+                web_ui=False,
+                desktop_notifications=False,
+            )
+            mon_zero = terminal_monitor.TerminalMonitor(cfg_zero, backend=backend)
+            code, msg = mon_zero.step()
+            self.assertEqual(code, 0)
+            self.assertEqual(msg, "MAX_SENDS_REACHED")
+            self.assertEqual(backend.sent_payloads, [])
+            self.assertEqual(backend.sent_keys, [])
+
+            # With max_sends=1, mode_switch sends Tab and stops before exceeding cap with continue_text.
+            backend_mode = MockBackend({"ok": True, "hist": "Plan · claude\nPlan ready\n", "busy": False})
+            cfg_one = terminal_monitor.MonitorConfig(
+                process="opencode",
+                profile="opencode",
+                continue_text="proceed",
+                idle_seconds=0.0,
+                cooldown_seconds=0.0,
+                max_sends=1,
+                state_dir=directory,
+                project_dir=directory,
+                smart_nudges=False,
+                auto_switch_modes=True,
+                web_ui=False,
+                desktop_notifications=False,
+            )
+            mon_one = terminal_monitor.TerminalMonitor(cfg_one, backend=backend_mode)
+            code, msg = mon_one.step()
+            self.assertEqual(code, 0)
+            self.assertEqual(msg, "MAX_SENDS_REACHED")
+            self.assertEqual(backend_mode.sent_keys, ["tab"])
+            self.assertEqual(backend_mode.sent_payloads, [])
+
+    def test_claim_monitor_lock_atomic_link_and_stale_recovery(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backend = MockBackend({"ok": True, "hist": "ready", "busy": False})
+            cfg = terminal_monitor.MonitorConfig(state_dir=directory, project_dir=directory, web_ui=False, desktop_notifications=False)
+            mon = terminal_monitor.TerminalMonitor(cfg, backend=backend)
+            # Active foreign PID blocks claim.
+            pathlib.Path(directory, "monitor.pid").write_text(json.dumps({"pid": 999999}), encoding="utf-8")
+            with mock.patch.object(terminal_monitor.monitor, "pid_is_alive", return_value=True):
+                self.assertFalse(mon._claim_monitor_lock())
+            # Dead foreign PID is recovered cleanly.
+            with mock.patch.object(terminal_monitor.monitor, "pid_is_alive", return_value=False):
+                self.assertTrue(mon._claim_monitor_lock())
+            mon._release_monitor_lock("stopped")
+            self.assertFalse(pathlib.Path(directory, "monitor.pid").exists())
+
+    def test_web_server_post_validation_sse_disconnect_and_idempotent_stop(self):
+        import socket
+
+        with tempfile.TemporaryDirectory() as directory:
+            status_path = pathlib.Path(directory, "status.json")
+            log_path = pathlib.Path(directory, "monitor.log")
+            answer_path = pathlib.Path(directory, "answer.txt")
+            status_path.write_text(json.dumps({"state": "idle", "pids": [1]}), encoding="utf-8")
+            log_path.write_text("2026-01-01T00:00:00Z START\n", encoding="utf-8")
+
+            server = terminal_monitor.MonitorWebServer(
+                str(status_path),
+                str(log_path),
+                port=0,
+                answer_path=str(answer_path),
+                state_root=directory,
+            )
+            url = server.start()
+            try:
+                # Invalid UTF-8 returns 400 instead of 500.
+                req = urllib.request.Request(
+                    f"{url}api/send",
+                    data=b"\xff\xfe\xfd",
+                    headers={"Content-Type": "application/json", "X-Monitor-Token": server.token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=2)
+                self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
+
+                # action="key" with unsupported/empty key never falls through to literal answer.
+                req_bad_key = urllib.request.Request(
+                    f"{url}api/send",
+                    data=json.dumps({"action": "key", "key": "", "payload": "rm -rf /"}).encode(),
+                    headers={"Content-Type": "application/json", "X-Monitor-Token": server.token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(req_bad_key, timeout=2)
+                self.assertEqual(ctx2.exception.code, 400)
+                ctx2.exception.close()
+                self.assertFalse(answer_path.exists())
+
+                # Unknown action returns 400.
+                req_unknown = urllib.request.Request(
+                    f"{url}api/send",
+                    data=json.dumps({"action": "exec", "payload": "whoami"}).encode(),
+                    headers={"Content-Type": "application/json", "X-Monitor-Token": server.token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx3:
+                    urllib.request.urlopen(req_unknown, timeout=2)
+                self.assertEqual(ctx3.exception.code, 400)
+                ctx3.exception.close()
+                self.assertFalse(answer_path.exists())
+
+                # action="key" with payload="tab" routes cleanly as KEY:tab.
+                req_key = urllib.request.Request(
+                    f"{url}api/send",
+                    data=json.dumps({"action": "key", "payload": "tab"}).encode(),
+                    headers={"Content-Type": "application/json", "X-Monitor-Token": server.token},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_key, timeout=2) as resp:
+                    self.assertEqual(resp.status, 200)
+                self.assertEqual(answer_path.read_text(encoding="utf-8").strip(), "KEY:tab")
+
+                # SSE sets X-Content-Type-Options: nosniff and exits cleanly when peer closes.
+                with socket.create_connection(("127.0.0.1", server.port), timeout=2) as sock:
+                    sock.sendall(
+                        (
+                            f"GET /api/stream?token={server.token} HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{server.port}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    header_chunk = sock.recv(4096).decode("utf-8", "replace")
+                    self.assertIn("X-Content-Type-Options: nosniff", header_chunk)
+            finally:
+                server.stop()
+                # Second stop is safely idempotent.
+                server.stop()
+
+    def test_tmux_send_key_separates_options_with_double_dash(self):
+        backend = terminal_monitor.TmuxBackend()
+        with mock.patch.object(backend, "_find_target", return_value="sess:0.0"), mock.patch.object(
+            terminal_monitor.backends, "run_command", return_value=(0, "", "")
+        ) as run_cmd:
+            ok, _ = backend.send_key("opencode", None, "tab")
+        self.assertTrue(ok)
+        run_cmd.assert_called_once_with(["tmux", "send-keys", "-t", "sess:0.0", "--", "Tab"])
+
+    def test_github_evidence_and_baseline_handle_malformed_json_and_env_publish(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pathlib.Path(directory, "package.json").write_text("[]", encoding="utf-8")
+            with mock.patch.object(terminal_monitor.github.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+                terminal_monitor.github, "run_command", return_value=(0, '[{"other": 1}]', "")
+            ):
+                baseline = terminal_monitor.capture_safety_baseline(directory)
+            self.assertEqual(baseline["releasesBefore"], [])
+
+            sha = "A" * 40
+            with mock.patch.object(
+                terminal_monitor.github,
+                "run_command",
+                return_value=(
+                    0,
+                    json.dumps(
+                        {
+                            "number": 7,
+                            "state": "OPEN",
+                            "headRefOid": "a" * 40,
+                            "statusCheckRollup": [{"name": "ci", "conclusion": "SUCCESS"}],
+                        }
+                    ),
+                    "",
+                ),
+            ):
+                gate = terminal_monitor.verify_merge_gate(directory, 7, sha)
+            self.assertTrue(gate["ok"])
+
+            state = terminal_monitor.TaskState(pr={"number": 7, "safetyBaselineCaptured": True, "tagsBefore": [], "releasesBefore": []})
+
+            def fake_evidence_cmd(cmd, cwd=None):
+                if cmd[:2] == ["ps", "-axo"]:
+                    return (0, "555 /usr/bin/env npm publish --access public", "")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return (0, "a" * 40, "")
+                if cmd[:2] == ["git", "ls-remote"]:
+                    return (0, f"{'a' * 40}\trefs/heads/main", "")
+                if cmd[:2] == ["git", "status"]:
+                    return (0, "", "")
+                if cmd[:2] == ["git", "tag"]:
+                    return (0, "", "")
+                if cmd[:2] == ["git", "merge-base"]:
+                    return (0, "", "")
+                if cmd[:3] == ["gh", "pr", "view"]:
+                    return (
+                        0,
+                        json.dumps(
+                            {
+                                "state": "MERGED",
+                                "headRefOid": "a" * 40,
+                                "mergeCommit": {"oid": "a" * 40},
+                                "statusCheckRollup": [{"name": "ci", "conclusion": "SUCCESS"}],
+                            }
+                        ),
+                        "",
+                    )
+                if cmd[:3] == ["gh", "release", "list"]:
+                    return (0, "[]", "")
+                return (1, "", "unexpected")
+
+            with mock.patch.object(terminal_monitor.github.shutil, "which", return_value="/usr/bin/gh"), mock.patch.object(
+                terminal_monitor.github, "run_command", side_effect=fake_evidence_cmd
+            ):
+                evidence = terminal_monitor.collect_final_evidence(directory, state, pr_number=7)
+            self.assertFalse(evidence["no_publish_process"])
+            self.assertIn("npm_package_json_invalid", evidence["evidence_errors"])
+            self.assertFalse(evidence["npm_registry_unchanged"])
+
+    def test_cli_config_supervise_launch_metadata_is_resumable_and_attach_deduplicates_prefix(self):
+        import io as _io
+
+        from terminal_monitor import cli as cli_module
+        from terminal_monitor import status as status_module
+
+        with tempfile.TemporaryDirectory() as directory:
+            cfg_file = pathlib.Path(directory, ".terminal-monitor.json")
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "supervise": True,
+                        "custom_profiles": {"mycustom": {"description": "My Custom Agent"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            # `profiles` lists discovered custom profiles.
+            out = _io.StringIO()
+            with mock.patch.object(sys, "argv", ["terminal_monitor", "profiles"]), mock.patch.object(
+                cli_module, "discover_config_file", return_value=cfg_file
+            ), mock.patch.object(sys, "stdout", out):
+                rc = cli_module.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("mycustom", out.getvalue())
+
+            # Config-driven supervise produces a launch_command trusted by resume_monitor.
+            captured_cfg: list[terminal_monitor.MonitorConfig] = []
+
+            class DummyMonitor:
+                def __init__(self, cfg):
+                    captured_cfg.append(cfg)
+                    self.state_dir = cfg.state_dir
+
+                def run(self):
+                    return 0
+
+            with mock.patch.object(
+                sys,
+                "argv",
+                ["terminal_monitor", "--project-dir", directory, "--state-dir", directory],
+            ), mock.patch.object(cli_module, "TerminalMonitor", DummyMonitor):
+                rc = cli_module.main()
+            self.assertEqual(rc, 0)
+            self.assertTrue(captured_cfg)
+            self.assertTrue(status_module._is_trusted_resume_command(list(captured_cfg[0].launch_command), pathlib.Path(directory)))
+
+            # _run_attach strips overlapping initial prefix without duplicating replay bytes.
+            class FakeAttachClient:
+                def snapshot(self, limit_bytes=512 * 1024):
+                    return b"hello\n"
+
+                def stream(self):
+                    yield b"hello\nworld\n"
+                    yield b"done\n"
+
+                def close(self):
+                    pass
+
+            buf = _io.BytesIO()
+
+            class FakeStdout:
+                buffer = buf
+
+            parser = cli_module.build_parser()
+            attach_args = parser.parse_args(["attach", "--read-only", "--state-dir", directory])
+            with mock.patch.object(terminal_monitor.managed_pty.ManagedSessionClient, "connect", return_value=FakeAttachClient()), mock.patch.object(
+                sys, "stdout", FakeStdout()
+            ):
+                rc = cli_module._run_attach(attach_args, terminal_monitor.MonitorConfig(state_dir=directory))
+            self.assertEqual(rc, 0)
+            self.assertEqual(buf.getvalue(), b"hello\nworld\ndone\n")
+
+    def test_closed_managed_session_client_fails_closed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            client = terminal_monitor.ManagedSessionClient(directory, "tok", "sid-1")
+            client.close()
+            with self.assertRaises(ValueError):
+                client.status()
+            with self.assertRaises(ValueError):
+                client.snapshot()
+            with self.assertRaises(ValueError):
+                next(client.stream())
 
 
 if __name__ == "__main__":
